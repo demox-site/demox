@@ -27,6 +27,17 @@
  * wildcard and are rejected. Failures throw CERT_RENEW_FAILED so the timer
  * invocation fails; they are not returned as success:false. A failed api
  * bind uses status "api not updated" and is never treated as success.
+ *
+ * Credential split for the 易点 function demox-cert-renew (role
+ * demox-cert-renew-role): DNSPod DNS-01 and EdgeOne (zone reads and
+ * ModifyHostsCertificate) use temporary credentials from AssumeRole into
+ * the 磷 role. UploadCertificate, other SSL calls, and SCF custom-domain
+ * reads and writes keep using this function's own role credentials. No
+ * session policy is attached. AssumeRole runs only when SCF_FUNCTIONNAME
+ * is demox-cert-renew. In-process monthly-renew executes inside
+ * demox-function-api or the user pool under the runtime role, which must
+ * not gain this AssumeRole; those invocations keep signing every call
+ * with the execution-role credentials.
  */
 
 const nodeCrypto = require('crypto');
@@ -267,52 +278,87 @@ function parseInteger(value, fallback) {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
-function getCreds() {
-  const secretId = process.env.TENCENTCLOUD_SECRETID || process.env.TENCENT_SECRET_ID || process.env.COS_SECRET_ID;
-  const secretKey = process.env.TENCENTCLOUD_SECRETKEY || process.env.TENCENT_SECRET_KEY || process.env.COS_SECRET_KEY;
-  const token = process.env.TENCENTCLOUD_SESSIONTOKEN || '';
-  if (!secretId || !secretKey) throw new Error('缺少腾讯云 API 密钥');
+// 磷账号里只放 DNS-01 和 EdgeOne 的角色。信任策略是易点账号根，调用方是
+// demox-cert-renew-role。不要把这条 AssumeRole 加到 runtime / function-api 角色上。
+const LIN_DNS_EO_ROLE_ARN = 'qcs::cam::uin/100021031865:roleName/demox-cert-dns-eo-role';
+const LIN_DNS_EO_SESSION_SECONDS = 7200;
+const LIN_DNS_EO_SESSION_NAME = 'demox-cert-renew';
+const LIN_ASSUME_FUNCTION_NAME = 'demox-cert-renew';
+const STS_HOST = 'sts.tencentcloudapi.com';
+
+// dnspod / teo 在磷账号。ssl 上传和读取、scf 自定义域名在易点账号。
+const CREDENTIAL_LANE = Object.freeze({
+  dnspod: 'lin',
+  teo: 'lin',
+  ssl: 'local',
+  scf: 'local'
+});
+
+function usesLinAssumeRole(env = process.env) {
+  return String((env && env.SCF_FUNCTIONNAME) || '') === LIN_ASSUME_FUNCTION_NAME;
+}
+
+function getCreds(env = process.env) {
+  const source = env || {};
+  const secretId = source.TENCENTCLOUD_SECRETID || source.TENCENT_SECRET_ID || source.COS_SECRET_ID;
+  const secretKey = source.TENCENTCLOUD_SECRETKEY || source.TENCENT_SECRET_KEY || source.COS_SECRET_KEY;
+  const token = source.TENCENTCLOUD_SESSIONTOKEN || '';
+  if (!secretId || !secretKey) {
+    const error = new Error('缺少腾讯云 API 密钥');
+    error.code = 'CERT_LOCAL_CREDENTIALS_MISSING';
+    throw error;
+  }
   return { secretId, secretKey, token };
 }
 
-async function callTencentCloudApi(options) {
-  const { secretId, secretKey, token } = getCreds();
-  const body = JSON.stringify(options.payload || {});
-  const timestamp = Math.floor(Date.now() / 1000);
+function buildSignedCloudRequest({
+  secretId,
+  secretKey,
+  token = '',
+  host,
+  service,
+  action,
+  version,
+  region,
+  payload,
+  timestamp = Math.floor(Date.now() / 1000)
+}) {
+  const body = JSON.stringify(payload || {});
   const date = new Date(timestamp * 1000).toISOString().slice(0, 10);
   const contentType = 'application/json; charset=utf-8';
   const signedHeaders = 'content-type;host;x-tc-action';
   const canonicalHeaders = [
     `content-type:${contentType}`,
-    `host:${options.host}`,
-    `x-tc-action:${options.action.toLowerCase()}`
+    `host:${host}`,
+    `x-tc-action:${action.toLowerCase()}`
   ].join('\n') + '\n';
   const hashedPayload = nodeCrypto.createHash('sha256').update(body).digest('hex');
   const canonicalRequest = ['POST', '/', '', canonicalHeaders, signedHeaders, hashedPayload].join('\n');
-  const credentialScope = `${date}/${options.service}/tc3_request`;
+  const credentialScope = `${date}/${service}/tc3_request`;
   const hashedCanonicalRequest = nodeCrypto.createHash('sha256').update(canonicalRequest).digest('hex');
   const stringToSign = ['TC3-HMAC-SHA256', String(timestamp), credentialScope, hashedCanonicalRequest].join('\n');
   const sign = (key, message, encoding) => nodeCrypto.createHmac('sha256', key).update(message).digest(encoding);
   const secretDate = sign(`TC3${secretKey}`, date);
-  const secretService = sign(secretDate, options.service);
+  const secretService = sign(secretDate, service);
   const secretSigning = sign(secretService, 'tc3_request');
   const signature = sign(secretSigning, stringToSign, 'hex');
-  const authorization = `TC3-HMAC-SHA256 Credential=${secretId}/${credentialScope}, ` +
-    `SignedHeaders=${signedHeaders}, Signature=${signature}`;
   const headers = {
-    Authorization: authorization,
+    Authorization: `TC3-HMAC-SHA256 Credential=${secretId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
     'Content-Type': contentType,
-    Host: options.host,
-    'X-TC-Action': options.action,
+    Host: host,
+    'X-TC-Action': action,
     'X-TC-Timestamp': String(timestamp),
-    'X-TC-Version': options.version,
-    'X-TC-Region': options.region || CONFIG.region
+    'X-TC-Version': version,
+    'X-TC-Region': region || CONFIG.region
   };
   if (token) headers['X-TC-Token'] = token;
+  return { host, headers, body };
+}
 
-  const raw = await new Promise((resolve, reject) => {
+function postCloud({ host, headers, body }) {
+  return new Promise((resolve, reject) => {
     const request = https.request(
-      { method: 'POST', host: options.host, path: '/', headers, timeout: 20_000 },
+      { method: 'POST', host, path: '/', headers, timeout: 20_000 },
       (response) => {
         let data = '';
         response.setEncoding('utf8');
@@ -331,7 +377,110 @@ async function callTencentCloudApi(options) {
     request.write(body);
     request.end();
   });
+}
 
+function assumeFailure(code) {
+  const safe = /^[A-Za-z0-9._:-]{1,64}$/.test(String(code || '')) ? String(code) : 'AssumeRoleFailed';
+  const error = new Error(`AssumeRole 失败: ${safe}`);
+  error.code = safe;
+  error.step = 'assume-lin';
+  error.retryable = false;
+  return error;
+}
+
+async function assumeLinDnsEoRole(localCreds, { request = postCloud, timestamp, region = 'ap-guangzhou' } = {}) {
+  if (!localCreds?.secretId || !localCreds?.secretKey) {
+    const error = new Error('缺少腾讯云 API 密钥');
+    error.code = 'CERT_LOCAL_CREDENTIALS_MISSING';
+    error.step = 'assume-lin';
+    error.retryable = false;
+    throw error;
+  }
+  const signed = buildSignedCloudRequest({
+    secretId: localCreds.secretId,
+    secretKey: localCreds.secretKey,
+    token: localCreds.token || '',
+    host: STS_HOST,
+    service: 'sts',
+    action: 'AssumeRole',
+    version: '2018-08-13',
+    region,
+    payload: {
+      RoleArn: LIN_DNS_EO_ROLE_ARN,
+      RoleSessionName: LIN_DNS_EO_SESSION_NAME,
+      DurationSeconds: LIN_DNS_EO_SESSION_SECONDS
+    },
+    timestamp
+  });
+  let raw;
+  try {
+    raw = await request(signed);
+  } catch {
+    throw assumeFailure('AssumeRoleFailed');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw || '{}');
+  } catch {
+    throw assumeFailure('AssumeRoleInvalid');
+  }
+  if (parsed.Response?.Error) throw assumeFailure(parsed.Response.Error.Code);
+  const credentials = parsed.Response?.Credentials || {};
+  if (!credentials.TmpSecretId || !credentials.TmpSecretKey || !credentials.Token) {
+    throw assumeFailure('AssumeRoleIncomplete');
+  }
+  return {
+    secretId: credentials.TmpSecretId,
+    secretKey: credentials.TmpSecretKey,
+    token: credentials.Token
+  };
+}
+
+function createCredentialResolver({
+  env = process.env,
+  localCreds,
+  assume = assumeLinDnsEoRole,
+  request,
+  region
+} = {}) {
+  let pending = null;
+  function local() {
+    return localCreds || getCreds(env);
+  }
+  return function credentialsFor(lane) {
+    if (lane !== 'lin' || !usesLinAssumeRole(env)) return Promise.resolve(local());
+    if (!pending) {
+      pending = Promise.resolve()
+        .then(() => assume(local(), { request, region }))
+        .catch((error) => {
+          pending = null;
+          throw error;
+        });
+    }
+    return pending;
+  };
+}
+
+async function callTencentCloudApi(options) {
+  const creds = options.credentials === undefined ? getCreds(options.env) : await options.credentials;
+  if (!creds?.secretId || !creds?.secretKey) {
+    const error = new Error('缺少腾讯云 API 密钥');
+    error.code = 'CERT_LOCAL_CREDENTIALS_MISSING';
+    throw error;
+  }
+  const signed = buildSignedCloudRequest({
+    secretId: creds.secretId,
+    secretKey: creds.secretKey,
+    token: creds.token || '',
+    host: options.host,
+    service: options.service,
+    action: options.action,
+    version: options.version,
+    region: options.region || CONFIG.region,
+    payload: options.payload,
+    timestamp: options.timestamp
+  });
+  const raw = await (options.request || postCloud)(signed);
   const parsed = JSON.parse(raw);
   if (parsed.Response?.Error) {
     const error = parsed.Response.Error;
@@ -340,25 +489,41 @@ async function callTencentCloudApi(options) {
   return parsed.Response || parsed;
 }
 
-function createApis(callApi = callTencentCloudApi) {
-  return {
-    dnspod: (action, payload) => callApi({
-      service: 'dnspod', host: 'dnspod.tencentcloudapi.com', version: '2021-03-23', action, payload
-    }),
-    ssl: (action, payload) => callApi({
-      service: 'ssl', host: 'ssl.tencentcloudapi.com', version: '2019-12-05', action, payload
-    }),
-    teo: (action, payload) => callApi({
-      service: 'teo', host: 'teo.tencentcloudapi.com', version: '2022-09-01', action, payload
-    }),
-    scf: (action, payload) => callApi({
-      service: 'scf', host: 'scf.tencentcloudapi.com', version: '2018-04-16', action, payload
-    })
+function createApis(options = {}) {
+  const settings = typeof options === 'function' ? { callApi: options } : (options || {});
+  const callApi = settings.callApi || callTencentCloudApi;
+  const env = settings.env || process.env;
+  const credentialsFor = settings.credentialsFor || createCredentialResolver({
+    env,
+    localCreds: settings.localCreds,
+    assume: settings.assume,
+    request: settings.request,
+    region: settings.region
+  });
+  const specs = {
+    dnspod: { service: 'dnspod', host: 'dnspod.tencentcloudapi.com', version: '2021-03-23' },
+    ssl: { service: 'ssl', host: 'ssl.tencentcloudapi.com', version: '2019-12-05' },
+    teo: { service: 'teo', host: 'teo.tencentcloudapi.com', version: '2022-09-01' },
+    scf: { service: 'scf', host: 'scf.tencentcloudapi.com', version: '2018-04-16' }
   };
+  const apis = {};
+  for (const [name, spec] of Object.entries(specs)) {
+    apis[name] = (action, payload) => callApi({
+      ...spec,
+      action,
+      payload,
+      region: settings.region,
+      env,
+      request: settings.request,
+      credentials: credentialsFor(CREDENTIAL_LANE[name])
+    });
+  }
+  return apis;
 }
 
-function createRenewService({ config: configInput = CONFIG, apis = createApis(), acmeClient = acme, wait = sleep, logger = console, clock = Date.now } = {}) {
+function createRenewService({ config: configInput = CONFIG, apis, credentials, acmeClient = acme, wait = sleep, logger = console, clock = Date.now } = {}) {
   const config = { ...CONFIG, ...configInput };
+  if (!apis) apis = createApis({ region: config.region, ...(credentials || {}) });
   const described = new Map();
 
   function targetIsDue(days, force) {
@@ -930,8 +1095,18 @@ exports.main = (event = {}) => runRenewal(event);
 exports.__private = {
   CONFIG,
   WILDCARD_REJECTED_CHALLENGES,
+  LIN_DNS_EO_ROLE_ARN,
+  LIN_DNS_EO_SESSION_SECONDS,
+  LIN_DNS_EO_SESSION_NAME,
+  LIN_ASSUME_FUNCTION_NAME,
+  CREDENTIAL_LANE,
+  usesLinAssumeRole,
   parseInteger,
   parseForce,
+  getCreds,
+  buildSignedCloudRequest,
+  assumeLinDnsEoRole,
+  createCredentialResolver,
   createApis,
   createRenewService,
   callTencentCloudApi,
