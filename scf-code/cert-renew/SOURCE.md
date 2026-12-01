@@ -22,3 +22,21 @@ Do not treat this file as proof that production `demox-cert-renew` already runs 
 - `readApiTarget` / `bindToScf` treat `Domain.UnExist` (and similar) as missing: WARN, no ALERT.
 - Prefer `DEMOX_API_CUSTOM_DOMAIN` (SCF_ env prefix is rejected by Tencent SCF). Values `off`/`none`/empty disable SCF custom-domain bind.
 - Live 磷 `demox-cert-job` production was published to version **2** with `DEMOX_API_CUSTOM_DOMAIN=off` the same day (EdgeOne renew stays on 磷; api.demox.site SCF domain is on 易点).
+
+## 2026-12-01 易点 cross-account credential split
+
+The 易点 SCF function `demox-cert-renew` (execution role `demox-cert-renew-role`) renews `demox.site` with two credential lanes. This file does not publish that function, move its alias, or change any timer.
+
+| Call | Credentials |
+| --- | --- |
+| DNSPod DNS-01 (`CreateRecord` / `DeleteRecord`) on `demox.site` | AssumeRole into 磷 |
+| EdgeOne zone reads and `ModifyHostsCertificate` on `zone-3kplfkbflnd6` | AssumeRole into 磷 |
+| SSL `UploadCertificate` and SSL reads | 易点 execution role |
+| SCF `GetCustomDomain` / `UpdateCustomDomain` | 易点 execution role |
+
+- Role ARN: `qcs::cam::uin/100021031865:roleName/demox-cert-dns-eo-role`
+- `DurationSeconds`: `7200`
+- `RoleSessionName`: `demox-cert-renew`
+- No session `Policy` is sent. The 磷 role policy is the boundary.
+- AssumeRole is called only when `SCF_FUNCTIONNAME` is `demox-cert-renew`. `demox-function-api` (磷 `monthly-renew`) and the user pool keep signing every call with their execution role. Do not add this AssumeRole to the runtime role.
+- Temporary keys stay in memory for that invocation. They are not written to `process.env`, logs, or this repo.

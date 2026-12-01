@@ -1367,3 +1367,237 @@ test('bindToScf Domain.UnExist returns domain_missing when not required', async 
   assert.deepEqual(result, { updated: false, reason: 'domain_missing' });
   assert.ok(warnings.some((line) => /api domain missing on bind/.test(line)));
 });
+
+// id / key / token 都是测试占位符，不是云上凭证。
+const LOCAL_CREDS = { secretId: 'ek-local-id', secretKey: 'ek-signing-key', token: 'ek-session-token' };
+const LIN_CREDS = { secretId: 'lin-temp-id', secretKey: 'lin-signing-key', token: 'lin-session-token' };
+
+function serviceForHost(host) {
+  return String(host || '').split('.')[0];
+}
+
+function signatureMatches(seen, creds) {
+  const rebuilt = __private.buildSignedCloudRequest({
+    secretId: creds.secretId,
+    secretKey: creds.secretKey,
+    token: creds.token,
+    host: seen.host,
+    service: serviceForHost(seen.host),
+    action: seen.headers['X-TC-Action'],
+    version: seen.headers['X-TC-Version'],
+    region: seen.headers['X-TC-Region'],
+    payload: JSON.parse(seen.body),
+    timestamp: Number(seen.headers['X-TC-Timestamp'])
+  });
+  return rebuilt.headers.Authorization === seen.headers.Authorization && rebuilt.body === seen.body;
+}
+
+function renewalResponse(action) {
+  const soon = new Date(Date.now() + 10 * 86_400_000).toISOString();
+  if (action === 'DescribeAccelerationDomains') {
+    return {
+      TotalCount: 3,
+      AccelerationDomains: ['demox.site', 'www.demox.site', '*.demox.site'].map((DomainName) => ({
+        DomainName,
+        Certificate: { List: [{ Type: 'upload', CertId: 'cert-old', ExpireTime: soon }] }
+      }))
+    };
+  }
+  if (action === 'GetCustomDomain') return scfDomain({ certId: 'cert-old' });
+  if (action === 'DescribeCertificate') {
+    return {
+      CertificateId: 'cert-old',
+      Domain: '*.demox.site',
+      SubjectAltName: ['*.demox.site', 'demox.site'],
+      CertEndTime: soon,
+      Status: 1
+    };
+  }
+  if (action === 'DescribeCertificates') return { Certificates: [], TotalCount: 0 };
+  if (action === 'CreateRecord') return { RecordId: 42 };
+  if (action === 'DeleteRecord' || action === 'ModifyHostsCertificate' || action === 'UpdateCustomDomain') return {};
+  if (action === 'UploadCertificate') return { CertificateId: 'cert-new' };
+  throw new Error(`unexpected cloud action ${action}`);
+}
+
+function cloudBody(payload) {
+  return JSON.stringify({ Response: payload });
+}
+
+function transport({ onAssume } = {}) {
+  const seen = [];
+  async function request({ host, headers, body }) {
+    const action = headers['X-TC-Action'];
+    seen.push({ host, action, headers, body });
+    if (action === 'AssumeRole') {
+      if (onAssume) return onAssume(JSON.parse(body));
+      return cloudBody({
+        Credentials: {
+          TmpSecretId: LIN_CREDS.secretId,
+          TmpSecretKey: LIN_CREDS.secretKey,
+          Token: LIN_CREDS.token
+        },
+        Expiration: '2030-01-01T00:00:00Z'
+      });
+    }
+    return cloudBody(renewalResponse(action));
+  }
+  return { request, seen };
+}
+
+function renewalAcme() {
+  return {
+    crypto: {
+      createPrivateKey: async () => 'account-key',
+      createCsr: async () => [Buffer.from('private-key'), 'csr']
+    },
+    Client: class Client {
+      async auto(options) {
+        const challenge = { type: 'dns-01' };
+        await options.challengeCreateFn({ identifier: { value: 'demox.site' } }, challenge, 'txt-value');
+        await options.challengeRemoveFn({}, challenge);
+        return 'certificate';
+      }
+    }
+  };
+}
+
+function runSplitRenew({ env, request, logger = { log() {}, warn() {}, error() {} } }) {
+  return __private.createRenewService({
+    config: config(),
+    credentials: { env, localCreds: LOCAL_CREDS, request },
+    acmeClient: renewalAcme(),
+    wait: async () => {},
+    logger
+  }).renew({ force: true });
+}
+
+test('易点 cert-renew assumes the 磷 DNS/EO role and keeps upload and SCF on the local role', async () => {
+  const { request, seen } = transport();
+  const result = await runSplitRenew({
+    env: { SCF_FUNCTIONNAME: 'demox-cert-renew' },
+    request
+  });
+  assert.equal(result.renewed, true);
+  assert.equal(result.newCertId, 'cert-new');
+
+  const assume = seen.filter((item) => item.action === 'AssumeRole');
+  assert.equal(assume.length, 1);
+  const assumeBody = JSON.parse(assume[0].body);
+  assert.equal(assumeBody.RoleArn, 'qcs::cam::uin/100021031865:roleName/demox-cert-dns-eo-role');
+  assert.equal(assumeBody.RoleArn, __private.LIN_DNS_EO_ROLE_ARN);
+  assert.equal(assumeBody.DurationSeconds, 7200);
+  assert.equal(assumeBody.DurationSeconds, __private.LIN_DNS_EO_SESSION_SECONDS);
+  assert.equal(assumeBody.RoleSessionName, 'demox-cert-renew');
+  assert.equal(Object.hasOwn(assumeBody, 'Policy'), false);
+  assert.equal(assume[0].host, 'sts.tencentcloudapi.com');
+  assert.equal(assume[0].headers['X-TC-Action'], 'AssumeRole');
+  assert.equal(signatureMatches(assume[0], LOCAL_CREDS), true);
+  assert.equal(signatureMatches(assume[0], LIN_CREDS), false);
+  assert.equal(assume[0].headers['X-TC-Token'], LOCAL_CREDS.token);
+  assert.equal(seen[0].action, 'AssumeRole');
+
+  const lane = {
+    DescribeAccelerationDomains: 'lin',
+    CreateRecord: 'lin',
+    DeleteRecord: 'lin',
+    ModifyHostsCertificate: 'lin',
+    DescribeCertificate: 'local',
+    DescribeCertificates: 'local',
+    UploadCertificate: 'local',
+    GetCustomDomain: 'local',
+    UpdateCustomDomain: 'local'
+  };
+  for (const item of seen) {
+    if (item.action === 'AssumeRole') continue;
+    const creds = lane[item.action] === 'lin' ? LIN_CREDS : LOCAL_CREDS;
+    const other = creds === LIN_CREDS ? LOCAL_CREDS : LIN_CREDS;
+    assert.equal(lane[item.action] === 'lin' || lane[item.action] === 'local', true, item.action);
+    assert.equal(signatureMatches(item, creds), true, item.action);
+    assert.equal(signatureMatches(item, other), false, item.action);
+    assert.equal(item.headers['X-TC-Token'], creds.token, item.action);
+    assert.notEqual(item.headers['X-TC-Token'], other.token, item.action);
+    assert.match(item.headers.Authorization, new RegExp(`Credential=${creds.secretId}/`));
+  }
+  const modify = seen.find((item) => item.action === 'ModifyHostsCertificate');
+  const upload = seen.find((item) => item.action === 'UploadCertificate');
+  const update = seen.find((item) => item.action === 'UpdateCustomDomain');
+  const create = seen.find((item) => item.action === 'CreateRecord');
+  assert.equal(modify.host, 'teo.tencentcloudapi.com');
+  assert.deepEqual(JSON.parse(modify.body).Hosts, ['*.demox.site', 'demox.site']);
+  assert.equal(create.host, 'dnspod.tencentcloudapi.com');
+  assert.equal(JSON.parse(create.body).Domain, 'demox.site');
+  assert.equal(upload.host, 'ssl.tencentcloudapi.com');
+  assert.equal(update.host, 'scf.tencentcloudapi.com');
+  assert.equal(JSON.parse(update.body).CertConfig.CertificateId, 'cert-new');
+  assert.equal(seen.filter((item) => item.action === 'CreateRecord').every((item) => item.headers['X-TC-Token'] === LIN_CREDS.token), true);
+  assert.equal(seen.filter((item) => item.action === 'UploadCertificate' || item.action === 'UpdateCustomDomain').every((item) => item.headers['X-TC-Token'] === LOCAL_CREDS.token), true);
+});
+
+test('function-api and the user pool do not AssumeRole and sign DNS and EdgeOne with the local role', async () => {
+  for (const name of ['demox-function-api', 'demox-user-nodejs', '']) {
+    const { request, seen } = transport({
+      onAssume() {
+        throw new Error('AssumeRole must not run');
+      }
+    });
+    const result = await runSplitRenew({
+      env: { SCF_FUNCTIONNAME: name },
+      request
+    });
+    assert.equal(result.renewed, true, name || '(empty)');
+    assert.equal(seen.some((item) => item.action === 'AssumeRole'), false, name || '(empty)');
+    for (const item of seen) {
+      assert.equal(signatureMatches(item, LOCAL_CREDS), true, `${name}:${item.action}`);
+      assert.equal(signatureMatches(item, LIN_CREDS), false, `${name}:${item.action}`);
+      assert.equal(item.headers['X-TC-Token'], LOCAL_CREDS.token);
+    }
+  }
+});
+
+test('AssumeRole denial fails closed and does not echo credential material', async () => {
+  const logs = [];
+  const { request, seen } = transport({
+    onAssume() {
+      return cloudBody({ Error: { Code: 'AccessDenied', Message: `do-not-leak ${LOCAL_CREDS.secretKey} ${LOCAL_CREDS.token}` } });
+    }
+  });
+  await assert.rejects(
+    () => __private.runRenewal({ force: true }, {
+      config: config(),
+      credentials: {
+        env: { SCF_FUNCTIONNAME: 'demox-cert-renew' },
+        localCreds: LOCAL_CREDS,
+        request
+      },
+      acmeClient: renewalAcme(),
+      wait: async () => {},
+      logger: {
+        log: (...args) => logs.push(args.join(' ')),
+        warn: (...args) => logs.push(args.join(' ')),
+        error: (...args) => logs.push(args.join(' '))
+      }
+    }),
+    (error) => {
+      assert.equal(error.code, 'CERT_RENEW_FAILED');
+      assert.match(error.message, /step=assume-lin/);
+      assert.match(error.message, /AssumeRole 失败: AccessDenied/);
+      assert.equal(error.message.includes(LOCAL_CREDS.secretKey), false);
+      assert.equal(error.message.includes(LOCAL_CREDS.token), false);
+      assert.equal(error.message.includes('do-not-leak'), false);
+      return true;
+    }
+  );
+  assert.deepEqual(seen.map((item) => item.action), ['AssumeRole']);
+  assert.equal(logs.join('\n').includes(LOCAL_CREDS.secretKey), false);
+  assert.equal(logs.join('\n').includes(LOCAL_CREDS.token), false);
+});
+
+test('credential lanes and AssumeRole constants stay on the 磷 DNS/EO role', () => {
+  assert.equal(__private.LIN_DNS_EO_ROLE_ARN, 'qcs::cam::uin/100021031865:roleName/demox-cert-dns-eo-role');
+  assert.equal(__private.LIN_DNS_EO_SESSION_SECONDS, 7200);
+  assert.deepEqual(__private.CREDENTIAL_LANE, { dnspod: 'lin', teo: 'lin', ssl: 'local', scf: 'local' });
+  assert.equal(__private.usesLinAssumeRole({ SCF_FUNCTIONNAME: 'demox-cert-renew' }), true);
+  assert.equal(__private.usesLinAssumeRole({ SCF_FUNCTIONNAME: 'demox-function-api' }), false);
+  assert.equal(__private.usesLinAssumeRole({}), false);
+});
