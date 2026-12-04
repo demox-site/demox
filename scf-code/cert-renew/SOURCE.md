@@ -30,9 +30,10 @@ The 易点 SCF function `demox-cert-renew` (execution role `demox-cert-renew-rol
 | Call | Credentials |
 | --- | --- |
 | DNSPod DNS-01 (`CreateRecord` / `DeleteRecord`) on `demox.site` | AssumeRole into 磷 |
-| EdgeOne zone reads and `ModifyHostsCertificate` on `zone-3kplfkbflnd6` | AssumeRole into 磷 |
-| SSL `UploadCertificate` and SSL reads | 易点 execution role |
-| SCF `GetCustomDomain` / `UpdateCustomDomain` | 易点 execution role |
+| EdgeOne zone reads and `ModifyHostsCertificate` on `zone-3kplfkbflnd6` | AssumeRole into 磷. The `CertId` is the one returned by the 磷 `UploadCertificate` below, or a `CertId` already read from that EdgeOne zone. |
+| SSL `UploadCertificate` for EdgeOne | AssumeRole into 磷. Bind uses `Response.CertificateId` from that call only. |
+| SSL `Describe*` and the 易点 `UploadCertificate` used for `api.demox.site` | 易点 execution role |
+| SCF `GetCustomDomain` / `UpdateCustomDomain` | 易点 execution role, 易点 `CertificateId` only |
 
 - Role ARN: `qcs::cam::uin/100021031865:roleName/demox-cert-dns-eo-role`
 - `DurationSeconds`: `7200`
@@ -40,3 +41,13 @@ The 易点 SCF function `demox-cert-renew` (execution role `demox-cert-renew-rol
 - No session `Policy` is sent. The 磷 role policy is the boundary.
 - AssumeRole is called only when `SCF_FUNCTIONNAME` is `demox-cert-renew`. `demox-function-api` (磷 `monthly-renew`) and the user pool keep signing every call with their execution role. Do not add this AssumeRole to the runtime role.
 - Temporary keys stay in memory for that invocation. They are not written to `process.env`, logs, or this repo.
+
+## 2026-12-04 磷 SSL upload before EdgeOne bind
+
+云帆 · 架构 added `ssl:UploadCertificate` on 磷 role `demox-cert-dns-eo-role` at 2026-12-04 09:36:52 Asia/Shanghai. That change did not stop 磷 `monthly-renew`, did not enable or edit the 易点 cert-renew timer, and did not upload or bind a certificate. Upload and EdgeOne bind through this path are still unverified; do not describe them as proven in production.
+
+The 易点 function still uploads to 易点 SSL when `api.demox.site` needs an 易点 `CertificateId`. Before `ModifyHostsCertificate`, it uploads the same material with the 磷 AssumeRole credentials and binds EdgeOne with the `CertificateId` returned by that 磷 call. A failed or empty 磷 upload does not fall back to the 易点 id. CertIds already on EdgeOne stay on EdgeOne; CertIds from the 易点 SSL list stay on the SCF custom domain.
+
+The 磷 credential may read and write DNSPod records, query and swap certificates on zone `zone-3kplfkbflnd6`, and call `ssl:UploadCertificate`. It must not call `ssl:Describe*`, `DeleteCertificate`, or `DeployCertificate`. This code does not list 磷 certificates or read their domain, expiry, or tags. Reuse of a 磷 id is limited to ids already present on an EdgeOne host. A hostname of `*.demox.site` is not treated as covering `demox.site`, because that would require the certificate SANs. A 磷 upload that succeeded but was not bound is not looked up later; the next issue uploads again with `Repeatable: true`. The permission added on 2026-12-04 is `ssl:UploadCertificate` only, so that Describe lookup is not implemented.
+
+Merging or publishing this function still needs 云帆's IAM and runtime review. This file does not publish the function, move its alias, or change any timer. The in-process 磷 `monthly-renew` path does not AssumeRole and still uses one certificate id.
