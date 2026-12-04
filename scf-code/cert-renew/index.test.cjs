@@ -1424,7 +1424,7 @@ function cloudBody(payload) {
   return JSON.stringify({ Response: payload });
 }
 
-function transport({ onAssume } = {}) {
+function transport({ onAssume, respond } = {}) {
   const seen = [];
   async function request({ host, headers, body }) {
     const action = headers['X-TC-Action'];
@@ -1439,6 +1439,14 @@ function transport({ onAssume } = {}) {
         },
         Expiration: '2030-01-01T00:00:00Z'
       });
+    }
+    if (respond) {
+      const custom = respond({ action, headers, body });
+      if (custom !== undefined) return custom;
+    }
+    if (action === 'UploadCertificate') {
+      const lin = headers['X-TC-Token'] === LIN_CREDS.token;
+      return cloudBody({ CertificateId: lin ? 'cert-lin' : 'cert-local' });
     }
     return cloudBody(renewalResponse(action));
   }
@@ -1462,24 +1470,45 @@ function renewalAcme() {
   };
 }
 
-function runSplitRenew({ env, request, logger = { log() {}, warn() {}, error() {} } }) {
+function runSplitRenew({ env, request, logger = { log() {}, warn() {}, error() {} }, force = true, clock }) {
   return __private.createRenewService({
     config: config(),
     credentials: { env, localCreds: LOCAL_CREDS, request },
     acmeClient: renewalAcme(),
     wait: async () => {},
-    logger
-  }).renew({ force: true });
+    logger,
+    clock
+  }).renew({ force });
 }
 
-test('易点 cert-renew assumes the 磷 DNS/EO role and keeps upload and SCF on the local role', async () => {
+function assertSignedBy(item, creds) {
+  const other = creds === LIN_CREDS ? LOCAL_CREDS : LIN_CREDS;
+  assert.equal(signatureMatches(item, creds), true, item.action);
+  assert.equal(signatureMatches(item, other), false, item.action);
+  assert.equal(item.headers['X-TC-Token'], creds.token, item.action);
+  assert.match(item.headers.Authorization, new RegExp(`Credential=${creds.secretId}/`));
+}
+
+test('易点 cert-renew uploads to 磷 SSL and binds EdgeOne with that CertId', async () => {
+  const logs = [];
   const { request, seen } = transport();
   const result = await runSplitRenew({
     env: { SCF_FUNCTIONNAME: 'demox-cert-renew' },
-    request
+    request,
+    logger: {
+      log: (line) => logs.push(String(line)),
+      warn: (line) => logs.push(String(line)),
+      error: (line) => logs.push(String(line))
+    }
   });
   assert.equal(result.renewed, true);
-  assert.equal(result.newCertId, 'cert-new');
+  assert.equal(result.path, 'issue');
+  assert.equal(result.newCertId, 'cert-lin');
+  assert.equal(result.linCertId, 'cert-lin');
+  assert.equal(result.ekCertId, 'cert-local');
+  assert.equal(logs.join('\n').includes('private-key'), false);
+  assert.equal(logs.join('\n').includes(LIN_CREDS.secretKey), false);
+  assert.equal(logs.join('\n').includes(LIN_CREDS.token), false);
 
   const assume = seen.filter((item) => item.action === 'AssumeRole');
   assert.equal(assume.length, 1);
@@ -1504,34 +1533,41 @@ test('易点 cert-renew assumes the 磷 DNS/EO role and keeps upload and SCF on 
     ModifyHostsCertificate: 'lin',
     DescribeCertificate: 'local',
     DescribeCertificates: 'local',
-    UploadCertificate: 'local',
     GetCustomDomain: 'local',
     UpdateCustomDomain: 'local'
   };
   for (const item of seen) {
-    if (item.action === 'AssumeRole') continue;
+    if (item.action === 'AssumeRole' || item.action === 'UploadCertificate') continue;
     const creds = lane[item.action] === 'lin' ? LIN_CREDS : LOCAL_CREDS;
-    const other = creds === LIN_CREDS ? LOCAL_CREDS : LIN_CREDS;
     assert.equal(lane[item.action] === 'lin' || lane[item.action] === 'local', true, item.action);
-    assert.equal(signatureMatches(item, creds), true, item.action);
-    assert.equal(signatureMatches(item, other), false, item.action);
-    assert.equal(item.headers['X-TC-Token'], creds.token, item.action);
-    assert.notEqual(item.headers['X-TC-Token'], other.token, item.action);
-    assert.match(item.headers.Authorization, new RegExp(`Credential=${creds.secretId}/`));
+    assertSignedBy(item, creds);
+    assert.equal(item.action === 'DeleteCertificate' || item.action === 'DeployCertificate', false);
   }
+  const uploads = seen.filter((item) => item.action === 'UploadCertificate');
+  assert.equal(uploads.length, 2);
+  assert.equal(uploads[0].host, 'ssl.tencentcloudapi.com');
+  assert.equal(uploads[1].host, 'ssl.tencentcloudapi.com');
+  assertSignedBy(uploads[0], LIN_CREDS);
+  assertSignedBy(uploads[1], LOCAL_CREDS);
+  const linUpload = JSON.parse(uploads[0].body);
+  const ekUpload = JSON.parse(uploads[1].body);
+  assert.deepEqual(linUpload, ekUpload);
+  assert.equal(linUpload.Repeatable, true);
+  assert.equal(Object.hasOwn(linUpload, 'Tags'), false);
+  assert.equal(linUpload.CertificatePublicKey, 'certificate');
+  assert.equal(seen.some((item) => item.host === 'ssl.tencentcloudapi.com' && item.action !== 'UploadCertificate' && item.headers['X-TC-Token'] === LIN_CREDS.token), false);
   const modify = seen.find((item) => item.action === 'ModifyHostsCertificate');
-  const upload = seen.find((item) => item.action === 'UploadCertificate');
   const update = seen.find((item) => item.action === 'UpdateCustomDomain');
   const create = seen.find((item) => item.action === 'CreateRecord');
   assert.equal(modify.host, 'teo.tencentcloudapi.com');
   assert.deepEqual(JSON.parse(modify.body).Hosts, ['*.demox.site', 'demox.site']);
+  assert.deepEqual(JSON.parse(modify.body).ServerCertInfo, [{ CertId: 'cert-lin' }]);
   assert.equal(create.host, 'dnspod.tencentcloudapi.com');
   assert.equal(JSON.parse(create.body).Domain, 'demox.site');
-  assert.equal(upload.host, 'ssl.tencentcloudapi.com');
   assert.equal(update.host, 'scf.tencentcloudapi.com');
-  assert.equal(JSON.parse(update.body).CertConfig.CertificateId, 'cert-new');
+  assert.equal(JSON.parse(update.body).CertConfig.CertificateId, 'cert-local');
   assert.equal(seen.filter((item) => item.action === 'CreateRecord').every((item) => item.headers['X-TC-Token'] === LIN_CREDS.token), true);
-  assert.equal(seen.filter((item) => item.action === 'UploadCertificate' || item.action === 'UpdateCustomDomain').every((item) => item.headers['X-TC-Token'] === LOCAL_CREDS.token), true);
+  assert.equal(seen.filter((item) => item.action === 'UpdateCustomDomain').every((item) => item.headers['X-TC-Token'] === LOCAL_CREDS.token), true);
 });
 
 test('function-api and the user pool do not AssumeRole and sign DNS and EdgeOne with the local role', async () => {
@@ -1546,7 +1582,13 @@ test('function-api and the user pool do not AssumeRole and sign DNS and EdgeOne 
       request
     });
     assert.equal(result.renewed, true, name || '(empty)');
+    assert.equal(result.newCertId, 'cert-local', name || '(empty)');
     assert.equal(seen.some((item) => item.action === 'AssumeRole'), false, name || '(empty)');
+    assert.equal(seen.filter((item) => item.action === 'UploadCertificate').length, 1, name || '(empty)');
+    const modify = seen.find((item) => item.action === 'ModifyHostsCertificate');
+    const update = seen.find((item) => item.action === 'UpdateCustomDomain');
+    assert.equal(JSON.parse(modify.body).ServerCertInfo[0].CertId, 'cert-local', name || '(empty)');
+    assert.equal(JSON.parse(update.body).CertConfig.CertificateId, 'cert-local', name || '(empty)');
     for (const item of seen) {
       assert.equal(signatureMatches(item, LOCAL_CREDS), true, `${name}:${item.action}`);
       assert.equal(signatureMatches(item, LIN_CREDS), false, `${name}:${item.action}`);
@@ -1596,8 +1638,241 @@ test('AssumeRole denial fails closed and does not echo credential material', asy
 test('credential lanes and AssumeRole constants stay on the 磷 DNS/EO role', () => {
   assert.equal(__private.LIN_DNS_EO_ROLE_ARN, 'qcs::cam::uin/100021031865:roleName/demox-cert-dns-eo-role');
   assert.equal(__private.LIN_DNS_EO_SESSION_SECONDS, 7200);
+  assert.equal(__private.LIN_SSL_UPLOAD_ACTION, 'UploadCertificate');
   assert.deepEqual(__private.CREDENTIAL_LANE, { dnspod: 'lin', teo: 'lin', ssl: 'local', scf: 'local' });
   assert.equal(__private.usesLinAssumeRole({ SCF_FUNCTIONNAME: 'demox-cert-renew' }), true);
   assert.equal(__private.usesLinAssumeRole({ SCF_FUNCTIONNAME: 'demox-function-api' }), false);
   assert.equal(__private.usesLinAssumeRole({}), false);
+});
+
+test('磷 SSL client rejects Describe, delete, and deploy before any request', async () => {
+  const { request, seen } = transport();
+  const apis = __private.createApis({
+    env: { SCF_FUNCTIONNAME: 'demox-cert-renew' },
+    localCreds: LOCAL_CREDS,
+    request
+  });
+  for (const action of ['DescribeCertificates', 'DescribeCertificate', 'DeleteCertificate', 'DeployCertificate']) {
+    assert.throws(() => apis.sslLin(action, { CertificateId: 'cert-x' }), (error) => {
+      assert.equal(error.code, 'CERT_LIN_SSL_ACTION_DENIED');
+      assert.match(error.message, new RegExp(`不允许调用 ssl:${action}`));
+      return true;
+    });
+  }
+  assert.equal(seen.length, 0);
+  const uploaded = await apis.sslLin('UploadCertificate', {
+    CertificatePublicKey: 'certificate',
+    CertificatePrivateKey: 'private-key'
+  });
+  assert.equal(uploaded.CertificateId, 'cert-lin');
+  assert.deepEqual(seen.map((item) => item.action), ['AssumeRole', 'UploadCertificate']);
+  assertSignedBy(seen[1], LIN_CREDS);
+});
+
+function renewalFailure(request) {
+  const logs = [];
+  return __private.runRenewal({ force: true }, {
+    config: config(),
+    credentials: {
+      env: { SCF_FUNCTIONNAME: 'demox-cert-renew' },
+      localCreds: LOCAL_CREDS,
+      request
+    },
+    acmeClient: renewalAcme(),
+    wait: async () => {},
+    logger: {
+      log: (...args) => logs.push(args.join(' ')),
+      warn: (...args) => logs.push(args.join(' ')),
+      error: (...args) => logs.push(args.join(' '))
+    }
+  }).then(() => {
+    throw new Error('expected renewal to fail');
+  }, (error) => ({ error, logs }));
+}
+
+test('磷 SSL upload failure does not bind EdgeOne with an 易点 CertId', async () => {
+  const { request, seen } = transport({
+    respond({ action, headers }) {
+      if (action === 'UploadCertificate' && headers['X-TC-Token'] === LIN_CREDS.token) {
+        return cloudBody({ Error: { Code: 'UnauthorizedOperation', Message: 'ssl:UploadCertificate is not authorized' } });
+      }
+      return undefined;
+    }
+  });
+  const { error, logs } = await renewalFailure(request);
+  assert.equal(error.code, 'CERT_RENEW_FAILED');
+  assert.equal(error.step, 'upload-ssl-lin');
+  assert.match(error.message, /step=upload-ssl-lin/);
+  assert.match(error.message, /未绑定 EdgeOne/);
+  assert.match(error.message, /也不会改用易点 CertId/);
+  assert.match(error.message, /UnauthorizedOperation/);
+  assert.equal(error.message.includes('private-key'), false);
+  assert.equal(error.message.includes(LOCAL_CREDS.secretKey), false);
+  assert.equal(error.message.includes(LIN_CREDS.secretKey), false);
+  assert.equal(logs.join('\n').includes('private-key'), false);
+  assert.equal(seen.some((item) => item.action === 'ModifyHostsCertificate'), false);
+  assert.equal(seen.some((item) => item.action === 'UpdateCustomDomain'), false);
+  assert.equal(seen.some((item) => item.action === 'UploadCertificate' && item.headers['X-TC-Token'] === LOCAL_CREDS.token), false);
+  assert.equal(seen.filter((item) => item.action === 'UploadCertificate' && item.headers['X-TC-Token'] === LIN_CREDS.token).length, 1);
+});
+
+test('磷 upload without CertificateId does not fall back to CertId or an 易点 id', async () => {
+  const { request, seen } = transport({
+    respond({ action, headers }) {
+      if (action === 'UploadCertificate' && headers['X-TC-Token'] === LIN_CREDS.token) {
+        return cloudBody({ CertId: 'cert-ek-lookalike' });
+      }
+      return undefined;
+    }
+  });
+  const { error } = await renewalFailure(request);
+  assert.equal(error.code, 'CERT_RENEW_FAILED');
+  assert.equal(error.step, 'upload-ssl-lin');
+  assert.match(error.message, /没有返回 CertificateId/);
+  assert.equal(error.message.includes('cert-ek-lookalike'), false);
+  assert.equal(seen.some((item) => item.action === 'ModifyHostsCertificate'), false);
+  assert.equal(seen.some((item) => item.action === 'UpdateCustomDomain'), false);
+  assert.equal(seen.some((item) => item.action === 'UploadCertificate' && item.headers['X-TC-Token'] === LOCAL_CREDS.token), false);
+  assert.equal(JSON.stringify(seen).includes('cert-ek-lookalike'), false);
+});
+
+function reusableEkCertificate() {
+  return {
+    CertificateId: 'cert-ek-recent',
+    Domain: '*.demox.site',
+    SubjectAltName: ['*.demox.site', 'demox.site'],
+    CertBeginTime: '2026-12-02T00:00:00Z',
+    CertEndTime: '2027-03-04T00:00:00Z',
+    Status: 1
+  };
+}
+
+test('a reusable 易点 SSL cert is not passed to EdgeOne', async () => {
+  const logs = [];
+  const { request, seen } = transport({
+    respond({ action }) {
+      if (action === 'DescribeCertificates') {
+        return cloudBody({ Certificates: [reusableEkCertificate()], TotalCount: 1 });
+      }
+      return undefined;
+    }
+  });
+  const result = await runSplitRenew({
+    env: { SCF_FUNCTIONNAME: 'demox-cert-renew' },
+    request,
+    clock: () => Date.parse('2026-12-04T00:00:00Z'),
+    logger: { log: (line) => logs.push(String(line)), warn() {}, error() {} }
+  });
+  assert.equal(result.path, 'issue');
+  assert.equal(result.linCertId, 'cert-lin');
+  assert.equal(result.ekCertId, 'cert-ek-recent');
+  assert.match(logs.join('\n'), /skip-ek-cert-for-edgeone certificateId=cert-ek-recent/);
+  const uploads = seen.filter((item) => item.action === 'UploadCertificate');
+  assert.equal(uploads.length, 1);
+  assertSignedBy(uploads[0], LIN_CREDS);
+  const modify = JSON.parse(seen.find((item) => item.action === 'ModifyHostsCertificate').body);
+  assert.deepEqual(modify.ServerCertInfo, [{ CertId: 'cert-lin' }]);
+  assert.equal(JSON.stringify(modify).includes('cert-ek-recent'), false);
+  const update = JSON.parse(seen.find((item) => item.action === 'UpdateCustomDomain').body);
+  assert.equal(update.CertConfig.CertificateId, 'cert-ek-recent');
+  assert.equal(update.CertConfig.CertificateId === 'cert-lin', false);
+});
+
+test('an EdgeOne CertId already on the writable hosts is not uploaded again and is not bound to SCF', async () => {
+  const now = Date.parse('2026-12-04T00:00:00Z');
+  const soon = new Date(now + 10 * 86_400_000).toISOString();
+  const fresh = new Date(now + 89 * 86_400_000).toISOString();
+  const logs = [];
+  const { request, seen } = transport({
+    respond({ action }) {
+      if (action === 'DescribeAccelerationDomains') {
+        return cloudBody({
+          TotalCount: 3,
+          AccelerationDomains: [
+            { DomainName: 'demox.site', Certificate: { List: [{ Type: 'upload', CertId: 'cert-lin-on-edge', ExpireTime: fresh }] } },
+            { DomainName: 'www.demox.site', Certificate: { List: [{ Type: 'upload', CertId: 'cert-www', ExpireTime: fresh }] } },
+            { DomainName: '*.demox.site', Certificate: { List: [{ Type: 'upload', CertId: 'cert-lin-on-edge', ExpireTime: fresh }] } }
+          ]
+        });
+      }
+      if (action === 'DescribeCertificate') {
+        return cloudBody({
+          CertificateId: 'cert-old',
+          Domain: '*.demox.site',
+          SubjectAltName: ['*.demox.site', 'demox.site'],
+          CertEndTime: soon,
+          Status: 1
+        });
+      }
+      return undefined;
+    }
+  });
+  const result = await runSplitRenew({
+    env: { SCF_FUNCTIONNAME: 'demox-cert-renew' },
+    request,
+    clock: () => now,
+    logger: { log: (line) => logs.push(String(line)), warn() {}, error() {} }
+  });
+  assert.equal(result.path, 'issue');
+  assert.equal(result.linCertId, 'cert-lin-on-edge');
+  assert.equal(result.ekCertId, 'cert-local');
+  assert.equal(result.edgeone.reason, 'already_bound');
+  assert.match(logs.join('\n'), /skip-lin-cert-for-scf certificateId=cert-lin-on-edge/);
+  const uploads = seen.filter((item) => item.action === 'UploadCertificate');
+  assert.equal(uploads.length, 1);
+  assertSignedBy(uploads[0], LOCAL_CREDS);
+  assert.equal(seen.some((item) => item.action === 'ModifyHostsCertificate'), false);
+  const update = JSON.parse(seen.find((item) => item.action === 'UpdateCustomDomain').body);
+  assert.equal(update.CertConfig.CertificateId, 'cert-local');
+  assert.equal(JSON.stringify(update).includes('cert-lin-on-edge'), false);
+  assert.equal(seen.some((item) => item.host === 'ssl.tencentcloudapi.com' && item.action.startsWith('Describe') && item.headers['X-TC-Token'] === LIN_CREDS.token), false);
+});
+
+test('a 磷 cert id seen only on the wildcard host is not assumed to cover apex or sent to SCF', async () => {
+  const now = Date.parse('2026-12-04T00:00:00Z');
+  const soon = new Date(now + 10 * 86_400_000).toISOString();
+  const fresh = new Date(now + 89 * 86_400_000).toISOString();
+  const { request, seen } = transport({
+    respond({ action }) {
+      if (action === 'DescribeAccelerationDomains') {
+        return cloudBody({
+          TotalCount: 3,
+          AccelerationDomains: [
+            { DomainName: 'demox.site', Certificate: { List: [{ Type: 'upload', CertId: 'cert-old', ExpireTime: soon }] } },
+            { DomainName: 'www.demox.site', Certificate: { List: [{ Type: 'upload', CertId: 'cert-www', ExpireTime: fresh }] } },
+            { DomainName: '*.demox.site', Certificate: { List: [{ Type: 'upload', CertId: 'cert-lin-on-edge', ExpireTime: fresh }] } }
+          ]
+        });
+      }
+      if (action === 'DescribeCertificate') {
+        return cloudBody({
+          CertificateId: 'cert-old',
+          Domain: 'api.demox.site',
+          SubjectAltName: ['api.demox.site'],
+          CertEndTime: soon,
+          Status: 1
+        });
+      }
+      return undefined;
+    }
+  });
+  const result = await runSplitRenew({
+    env: { SCF_FUNCTIONNAME: 'demox-cert-renew' },
+    request,
+    clock: () => now,
+    force: false
+  });
+  assert.equal(result.linCertId, 'cert-lin');
+  assert.equal(result.ekCertId, 'cert-local');
+  const uploads = seen.filter((item) => item.action === 'UploadCertificate');
+  assert.deepEqual(uploads.map((item) => item.headers['X-TC-Token']), [LIN_CREDS.token, LOCAL_CREDS.token]);
+  const modify = JSON.parse(seen.find((item) => item.action === 'ModifyHostsCertificate').body);
+  assert.deepEqual(modify.Hosts, ['demox.site']);
+  assert.deepEqual(modify.ServerCertInfo, [{ CertId: 'cert-lin' }]);
+  assert.equal(JSON.stringify(modify).includes('cert-lin-on-edge'), false);
+  assert.equal(JSON.stringify(modify).includes('cert-local'), false);
+  const update = JSON.parse(seen.find((item) => item.action === 'UpdateCustomDomain').body);
+  assert.equal(update.CertConfig.CertificateId, 'cert-local');
+  assert.equal(JSON.stringify(update).includes('cert-lin-on-edge'), false);
+  assert.equal(seen.some((item) => item.host === 'ssl.tencentcloudapi.com' && item.action.startsWith('Describe') && item.headers['X-TC-Token'] === LIN_CREDS.token), false);
 });

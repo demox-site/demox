@@ -13,7 +13,11 @@
  * writable target, or by an SSL cert issued in the last few days for the
  * same name set with more than 60 days left, that CertificateId is reused
  * and issue plus upload are skipped. Bind skips a target that already has
- * that cert. The runtime role may lack ssl:DescribeCertificate and
+ * that cert. On demox-cert-renew those ids stay in the account that produced
+ * them: a CertId read from EdgeOne is reused only for EdgeOne, and a CertId
+ * from the 易点 SSL list is reused only for the SCF custom domain. The 磷
+ * role is not asked to ssl:Describe* domain, expiry, or a reusable upload.
+ * The runtime role may lack ssl:DescribeCertificate and
  * ssl:DescribeCertificates: a failed api expiry read is treated as due, and
  * an authorization failure on the certificate list falls through to issue.
  *
@@ -29,15 +33,21 @@
  * bind uses status "api not updated" and is never treated as success.
  *
  * Credential split for the 易点 function demox-cert-renew (role
- * demox-cert-renew-role): DNSPod DNS-01 and EdgeOne (zone reads and
- * ModifyHostsCertificate) use temporary credentials from AssumeRole into
- * the 磷 role. UploadCertificate, other SSL calls, and SCF custom-domain
- * reads and writes keep using this function's own role credentials. No
- * session policy is attached. AssumeRole runs only when SCF_FUNCTIONNAME
- * is demox-cert-renew. In-process monthly-renew executes inside
- * demox-function-api or the user pool under the runtime role, which must
- * not gain this AssumeRole; those invocations keep signing every call
- * with the execution-role credentials.
+ * demox-cert-renew-role), only when SCF_FUNCTIONNAME is demox-cert-renew:
+ * DNSPod DNS-01, EdgeOne zone reads, and ModifyHostsCertificate use
+ * temporary credentials from AssumeRole into 磷 role
+ * demox-cert-dns-eo-role (DurationSeconds 7200, no session policy). That
+ * same AssumeRole credential may ssl:UploadCertificate. The CertificateId
+ * in the 磷 UploadCertificate response is the only new id passed to
+ * ModifyHostsCertificate. 易点 SSL reads (Describe*), the 易点
+ * UploadCertificate used for api.demox.site, and SCF custom-domain reads
+ * and writes stay on this function's own role. A 易点 CertId is never
+ * passed to EdgeOne, and a 磷 CertId is never passed to the 易点 SCF
+ * domain. The 磷 credential must not call ssl:Describe*, DeleteCertificate,
+ * or DeployCertificate. If the 磷 upload fails or returns no CertificateId,
+ * EdgeOne is left unchanged. In-process monthly-renew inside
+ * demox-function-api or the user pool does not AssumeRole; those
+ * invocations keep one certificate id for every bind.
  */
 
 const nodeCrypto = require('crypto');
@@ -134,6 +144,8 @@ function formatRenewalAlert(error) {
   if (error?.step) parts.push(`step=${error.step}`);
   if (error?.status) parts.push(`status=${error.status}`);
   if (error?.newCertId) parts.push(`newCertId=${error.newCertId}`);
+  if (error?.linCertId) parts.push(`linCertId=${error.linCertId}`);
+  if (error?.ekCertId) parts.push(`ekCertId=${error.ekCertId}`);
   if (error?.path) parts.push(`path=${error.path}`);
   if (Array.isArray(error?.attempts) && error.attempts.length) {
     parts.push(`attempts=${error.attempts.map((item) => item.id).join('→')}`);
@@ -286,13 +298,24 @@ const LIN_DNS_EO_SESSION_NAME = 'demox-cert-renew';
 const LIN_ASSUME_FUNCTION_NAME = 'demox-cert-renew';
 const STS_HOST = 'sts.tencentcloudapi.com';
 
-// dnspod / teo 在磷账号。ssl 上传和读取、scf 自定义域名在易点账号。
+// dnspod / teo 走磷凭证。ssl 这条 lane 仍是易点：Describe* 和易点上传、scf 自定义域名
+// 都留在本函数角色。磷侧只额外允许 UploadCertificate，走下面的 sslLin，不把这条 lane 改成 lin。
 const CREDENTIAL_LANE = Object.freeze({
   dnspod: 'lin',
   teo: 'lin',
   ssl: 'local',
   scf: 'local'
 });
+const LIN_SSL_UPLOAD_ACTION = 'UploadCertificate';
+
+function rejectLinSslAction(action) {
+  if (action === LIN_SSL_UPLOAD_ACTION) return;
+  const error = new Error(`磷凭证不允许调用 ssl:${action || '未知'}，只允许 ${LIN_SSL_UPLOAD_ACTION}`);
+  error.code = 'CERT_LIN_SSL_ACTION_DENIED';
+  error.step = 'upload-ssl-lin';
+  error.retryable = false;
+  throw error;
+}
 
 function usesLinAssumeRole(env = process.env) {
   return String((env && env.SCF_FUNCTIONNAME) || '') === LIN_ASSUME_FUNCTION_NAME;
@@ -518,11 +541,26 @@ function createApis(options = {}) {
       credentials: credentialsFor(CREDENTIAL_LANE[name])
     });
   }
+  // 磷 UploadCertificate 单独走 AssumeRole。不要从这里发 Describe*、删除或部署。
+  apis.sslLin = (action, payload) => {
+    rejectLinSslAction(action);
+    return callApi({
+      ...specs.ssl,
+      action,
+      payload,
+      region: settings.region,
+      env,
+      request: settings.request,
+      credentials: credentialsFor('lin')
+    });
+  };
   return apis;
 }
 
 function createRenewService({ config: configInput = CONFIG, apis, credentials, acmeClient = acme, wait = sleep, logger = console, clock = Date.now } = {}) {
   const config = { ...CONFIG, ...configInput };
+  const runtimeEnv = credentials?.env || process.env;
+  const crossAccountEo = usesLinAssumeRole(runtimeEnv);
   if (!apis) apis = createApis({ region: config.region, ...(credentials || {}) });
   const described = new Map();
 
@@ -764,15 +802,49 @@ function createRenewService({ config: configInput = CONFIG, apis, credentials, a
     throw new Error('证书签发失败');
   }
 
-  async function uploadToSsl(cert, key) {
-    const response = await apis.ssl('UploadCertificate', {
+  function certificateUploadBody(cert, key) {
+    return {
       CertificatePublicKey: cert,
       CertificatePrivateKey: key,
       CertificateType: 'SVR',
       Alias: `wildcard-demox.site-LE-${new Date(clock()).toISOString().slice(0, 10)}`,
       Repeatable: true
-    });
+    };
+  }
+
+  async function uploadToSsl(cert, key) {
+    const response = await apis.ssl('UploadCertificate', certificateUploadBody(cert, key));
     return response.CertificateId;
+  }
+
+  async function uploadToLinSsl(cert, key) {
+    if (typeof apis.sslLin !== 'function') {
+      const error = new Error('缺少磷 SSL 上传入口，拒绝用易点 CertId 绑定 EdgeOne');
+      error.code = 'CERT_LIN_UPLOAD_UNAVAILABLE';
+      error.step = 'upload-ssl-lin';
+      error.retryable = false;
+      throw error;
+    }
+    let response;
+    try {
+      response = await apis.sslLin('UploadCertificate', certificateUploadBody(cert, key));
+    } catch (error) {
+      const wrapped = new Error(`磷 SSL 上传失败，未绑定 EdgeOne，也不会改用易点 CertId: ${error.message}`);
+      wrapped.code = 'CERT_LIN_UPLOAD_FAILED';
+      wrapped.step = 'upload-ssl-lin';
+      wrapped.retryable = false;
+      wrapped.cause = error;
+      throw wrapped;
+    }
+    const certId = String(response?.CertificateId || '').trim();
+    if (!certId) {
+      const error = new Error('磷 SSL 上传没有返回 CertificateId，拒绝用易点 CertId 绑定 EdgeOne');
+      error.code = 'CERT_LIN_UPLOAD_EMPTY';
+      error.step = 'upload-ssl-lin';
+      error.retryable = false;
+      throw error;
+    }
+    return certId;
   }
 
   async function bindToEdgeOne(certId, hosts) {
@@ -787,7 +859,7 @@ function createRenewService({ config: configInput = CONFIG, apis, credentials, a
     return { updated: true, hosts: list };
   }
 
-  async function findBoundReuse(targets, dueTargets, { force = false, now = clock() } = {}) {
+  async function findBoundReuse(targets, dueTargets, { force = false, now = clock(), readCertificate = true } = {}) {
     const groups = new Map();
     for (const target of targets) {
       if (!target.present || !target.certId || target.days == null) continue;
@@ -810,12 +882,15 @@ function createRenewService({ config: configInput = CONFIG, apis, credentials, a
     for (const group of groups.values()) {
       let names = [];
       let issued = null;
-      try {
-        const view = await describeCert(group.certId);
-        names = certNames(view);
-        issued = issuedAt(view);
-      } catch (error) {
-        logger.warn?.(redactSecrets(`cert-renew 读取已绑定证书的域名失败，改用主机名判断覆盖：${error.message}`));
+      // 磷 EdgeOne 上读到的 CertId 不用易点 DescribeCertificate 解释，避免把两个账号的证书搅在一起。
+      if (readCertificate) {
+        try {
+          const view = await describeCert(group.certId);
+          names = certNames(view);
+          issued = issuedAt(view);
+        } catch (error) {
+          logger.warn?.(redactSecrets(`cert-renew 读取已绑定证书的域名失败，改用主机名判断覆盖：${error.message}`));
+        }
       }
       if (group.forcedOnly) {
         if (issued == null) {
@@ -951,6 +1026,157 @@ function createRenewService({ config: configInput = CONFIG, apis, credentials, a
     return { updated: true, previousCertId: current, certId };
   }
 
+  async function renewAcrossAccounts({ force, now, targets, due, sites, apiTarget, days, dueLabel }) {
+    const dueEdge = due.filter((target) => target.kind === 'edgeone' && target.writable);
+    const edgeTargets = targets.filter((target) => target.kind === 'edgeone');
+    let linReuse = null;
+    if (dueEdge.length) {
+      try {
+        // CertId 来自 EdgeOne 响应，属于磷。不调用 ssl:Describe*，因此不能读取 SAN。
+        // 只根据已经绑在 EdgeOne 主机上的名字判断覆盖：*.demox.site 这一条主机名
+        // 覆盖不了 apex，缺 SAN 时会重新签发并上传，而不是把易点 CertId 拿来绑。
+        linReuse = await findBoundReuse(edgeTargets, dueEdge, { force, now, readCertificate: false });
+      } catch (error) {
+        throw annotateRenewError(error, 'list-ssl', days);
+      }
+    }
+    let ekReuse = null;
+    if (apiTarget?.due) {
+      try {
+        ekReuse = await findUploadedReuse(now);
+      } catch (error) {
+        if (isSslReadDenied(error)) {
+          logger.warn?.(redactSecrets(`cert-renew DescribeCertificates 无权限，改为签发：${error.message}`));
+        } else {
+          throw annotateRenewError(error, 'list-ssl', days);
+        }
+      }
+    }
+
+    const needLinUpload = dueEdge.length > 0 && !linReuse;
+    const needEkUpload = Boolean(apiTarget?.due) && !ekReuse;
+    if (ekReuse && needLinUpload) {
+      logPath('skip-ek-cert-for-edgeone', {
+        certificateId: ekReuse.certificateId,
+        reason: '易点 CertId 不绑定磷 EdgeOne'
+      });
+    }
+    if (linReuse && apiTarget?.due) {
+      logPath('skip-lin-cert-for-scf', {
+        certificateId: linReuse.certificateId,
+        reason: '磷 CertId 不绑定易点 SCF'
+      });
+    }
+
+    let linCertId = linReuse?.certificateId || null;
+    let ekCertId = ekReuse?.certificateId || null;
+    let attempt = null;
+    let path;
+    if (needLinUpload || needEkUpload) {
+      path = 'issue';
+      logPath(path, { due: dueLabel });
+      let issued;
+      try {
+        issued = await issueCertificate();
+      } catch (error) {
+        throw annotateRenewError(error, 'issue', days);
+      }
+      attempt = issued.attempt;
+      if (needLinUpload) {
+        try {
+          linCertId = await uploadToLinSsl(issued.cert, issued.key);
+        } catch (error) {
+          throw annotateRenewError(error, 'upload-ssl-lin', days);
+        }
+      }
+      if (needEkUpload) {
+        try {
+          ekCertId = await uploadToSsl(issued.cert, issued.key);
+          if (!ekCertId) {
+            const error = new Error('易点 SSL 上传没有返回 CertificateId');
+            error.step = 'upload-ssl';
+            error.retryable = false;
+            throw error;
+          }
+        } catch (error) {
+          if (needLinUpload && linCertId) error.linCertId = linCertId;
+          throw annotateRenewError(stampRenewError(error, { path }), 'upload-ssl', days);
+        }
+      }
+    } else if (linReuse && ekReuse) {
+      path = 'reuse-scoped';
+      logPath(path, { due: dueLabel });
+    } else if (linReuse) {
+      path = linReuse.path;
+      logPath(path, { certificateId: linCertId, due: dueLabel });
+    } else if (ekReuse) {
+      path = ekReuse.path;
+      logPath(path, { certificateId: ekCertId, due: dueLabel });
+    } else {
+      logPath('not-due', { reason: 'no-account-scoped-target' });
+      return {
+        renewed: false,
+        reused: false,
+        path: 'not-due',
+        reason: 'not_due',
+        remainingDays: days,
+        threshold: config.thresholdDays,
+        targets: targets.map(summarizeTarget)
+      };
+    }
+
+    let edgeBind = { updated: false, reason: 'not_due' };
+    if (dueEdge.length) {
+      if (!linCertId) {
+        const error = new Error('没有磷 CertId，拒绝用易点 CertId 绑定 EdgeOne');
+        error.code = 'CERT_LIN_CERT_ID_MISSING';
+        error.step = 'upload-ssl-lin';
+        error.retryable = false;
+        throw annotateRenewError(error, 'upload-ssl-lin', days);
+      }
+      try {
+        edgeBind = await bindDueEdge(linCertId, due);
+      } catch (error) {
+        throw annotateRenewError(stampRenewError(error, { newCertId: linCertId, path }), 'bind-edgeone', days);
+      }
+    }
+    let scfBind = { updated: false, reason: 'not_due' };
+    if (apiTarget?.due) {
+      if (!ekCertId) {
+        const error = new Error('没有易点 CertId，拒绝用磷 CertId 绑定 SCF 自定义域名');
+        error.code = 'CERT_EK_CERT_ID_MISSING';
+        error.step = 'bind-scf';
+        error.retryable = false;
+        if (linCertId) error.linCertId = linCertId;
+        throw annotateRenewError(error, 'bind-scf', apiTarget.days);
+      }
+      try {
+        scfBind = await bindDueApi(ekCertId);
+      } catch (error) {
+        if (linCertId) error.linCertId = linCertId;
+        error.ekCertId = ekCertId;
+        throw annotateRenewError(stampRenewError(error, { newCertId: ekCertId, path }), 'bind-scf', apiTarget.days);
+      }
+    }
+    logger.log?.(`cert-renew accounts linCertId=${linCertId || '-'} ekCertId=${ekCertId || '-'}`);
+    return {
+      renewed: path === 'issue',
+      reused: path !== 'issue',
+      path,
+      reason: path === 'issue' ? 'issued' : 'reused_existing',
+      oldCertId: sites?.certId,
+      newCertId: linCertId || ekCertId,
+      linCertId,
+      ekCertId,
+      previousRemainingDays: sites?.days ?? null,
+      apiRemainingDays: apiTarget?.days ?? null,
+      attempt,
+      edgeone: edgeBind,
+      scf: scfBind,
+      targets: targets.map(summarizeTarget)
+    };
+  }
+
   async function renew({ force = false } = {}) {
     const now = clock();
     let targets;
@@ -983,6 +1209,10 @@ function createRenewService({ config: configInput = CONFIG, apis, credentials, a
         'bind-scf',
         days
       );
+    }
+
+    if (crossAccountEo) {
+      return renewAcrossAccounts({ force, now, targets, due, sites, apiTarget, days, dueLabel });
     }
 
     let reused = null;
@@ -1084,6 +1314,8 @@ async function runRenewal(event = {}, deps = {}) {
     wrapped.status = error.status;
     wrapped.step = error.step;
     wrapped.newCertId = error.newCertId;
+    wrapped.linCertId = error.linCertId;
+    wrapped.ekCertId = error.ekCertId;
     wrapped.path = error.path;
     wrapped.cause = error;
     throw wrapped;
@@ -1099,6 +1331,7 @@ exports.__private = {
   LIN_DNS_EO_SESSION_SECONDS,
   LIN_DNS_EO_SESSION_NAME,
   LIN_ASSUME_FUNCTION_NAME,
+  LIN_SSL_UPLOAD_ACTION,
   CREDENTIAL_LANE,
   usesLinAssumeRole,
   parseInteger,
