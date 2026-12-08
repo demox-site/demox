@@ -64,7 +64,7 @@ req.Template = {
     "TemplateID": 226012,
     "TemplateData": json.dumps({"siteId": "10086", "siteName": "...", "reason": "...", "replyDays": "3"}, ensure_ascii=False),
 }
-req.ReplyToAddresses = "phosa@qq.com"                   # 申诉回信落点，见下
+req.ReplyToAddresses = "appeal@mail.demox.site"         # 代码默认；BAN_NOTICE_REPLY_TO 非空时覆盖
 client.SendEmail(req)
 ```
 
@@ -123,7 +123,7 @@ DeliverTime    22:51:16
 - 忽略 Reply-To 时，回复会发到 `noreply@mail.demox.site`。而 **SES 只发不收**，这封信会被退，且退给发信人，我们这边看不到 —— **静默失败**
 - 跨组织域的 Reply-To（`mail.demox.site` → `qq.com`）在部分反垃圾规则里是负面信号，影响进箱率
 
-所以 Reply-To 指个人邮箱只适合过渡。终局是收信子域建好后，正文写 `appeal@...` 且 Reply-To 同主域，双保险——正文加邮箱需要模板重新送审，等 REQ-28 定了再一次性改。
+代码默认现为 `appeal@mail.demox.site`，与 From `noreply@mail.demox.site` 同域；`BAN_NOTICE_REPLY_TO` 设了非空值时仍以环境变量为准。同域收信尚未就绪，回复发到 `appeal@mail.demox.site` 时 SES 只发不收，在 REQ-28 收信路径就绪前可能静默失败。上面 2026-10-17 的实测仍是跨域 `phosa@qq.com`，只说明 Reply-To 会被客户端回填。正文写上该地址需要模板重新送审，这次不改模板。
 
 ## 未完成
 

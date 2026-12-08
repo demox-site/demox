@@ -1817,7 +1817,8 @@ async function callTencentCloudApi(opts) {
 const { assertPlatformSesSend } = require('./ses-allowlist.js');
 const BAN_NOTICE_TEMPLATE_ID = 226012;
 const BAN_NOTICE_REPLY_DAYS = '3';
-const BAN_NOTICE_REPLY_TO = 'phosa@qq.com';
+// 与 From noreply@mail.demox.site 同域。同域收信（REQ-28）尚未就绪；BAN_NOTICE_REPLY_TO 非空时覆盖。
+const BAN_NOTICE_REPLY_TO = 'appeal@mail.demox.site';
 
 function banNoticeInvalid() {
   const error = new Error('停用通知变量不合格');

@@ -94,16 +94,16 @@ Demox
 | `{{停用原因}}` | `{{reason}}` |
 | `{{答复工作日}}` | `{{replyDays}}` |
 
-发信前 `assertBanNoticeData` 会检查这四个变量：空值、没替换干净的 `{{` / `}}`、一封里出现多个站点、`replyDays` 不是 `3`，都拒绝且不调用 SES。`BAN_NOTICE_DRY_RUN=1` 时做完白名单和这项校验后直接返回，不发信。停用通知的 Reply-To 读 `BAN_NOTICE_REPLY_TO`，未设置时仍是 `phosa@qq.com`。
+发信前 `assertBanNoticeData` 会检查这四个变量：空值、没替换干净的 `{{` / `}}`、一封里出现多个站点、`replyDays` 不是 `3`，都拒绝且不调用 SES。`BAN_NOTICE_DRY_RUN=1` 时做完白名单和这项校验后直接返回，不发信。停用通知的 Reply-To 读 `BAN_NOTICE_REPLY_TO`，未设置时代码默认是 `appeal@mail.demox.site`（与 From `noreply@mail.demox.site` 同域）。环境变量设了非空值时仍以它为准。
 
 **申诉邮箱不写进正文，走 Reply-To。** 两个原因：
 
 1. 腾讯云模板审核禁止 URL，并对「加 QQ / 加微信」类联系方式敏感，正文里写邮箱是给自己找审核麻烦；
-2. 申诉信箱最终叫什么还没定（REQ-28 的收信方案未拍板）。邮箱留在 `ReplyToAddresses` 里，将来换地址只改一行代码，模板不用重新送审。
+2. 同域收信还没就绪（REQ-28）。地址留在 `ReplyToAddresses` 里，换地址只改代码默认值或 `BAN_NOTICE_REPLY_TO`，模板不用重新送审。
 
-正文里因此写成「直接回复本邮件提交申诉」。`ReplyToAddresses` 与正文指向的申诉入口必须是同一个，改一处要同时改另一处。
+正文模板仍是「直接回复本邮件提交申诉」，这次不改 SES 模板。`ReplyToAddresses` 与正文指向的申诉入口应当是同一个；收信就绪、正文要写上地址时，再一起改并重新送审。
 
-2026-10-17 23:03 实测：QQ 邮箱点「回复」，收件人栏确实回填成 Reply-To 地址。但这依赖客户端遵守 Reply-To（主流客户端都遵守，非协议强制），且跨组织域的 Reply-To 在部分反垃圾规则里是负面信号。所以这是过渡形态，不是终局——收信子域建好后应改成「正文写地址 + Reply-To 同主域」。细节见 `docs/ses-send-channel.md` 的「Reply-To 实测」。
+2026-10-17 23:03 实测：QQ 邮箱点「回复」，收件人栏确实回填成 Reply-To 地址。跨组织域的 Reply-To（当时是 `phosa@qq.com`，`mail.demox.site` → `qq.com`）在部分反垃圾规则里是负面信号，所以代码默认改成同域 `appeal@mail.demox.site`。同域收信尚未就绪：回复发到这个地址时 SES 只发不收，在 REQ-28 收信路径就绪前可能静默失败。细节见 `docs/ses-send-channel.md` 的「Reply-To 实测」。
 
 **英文版还没提交。** 一个模板只能有一套正文，英文需要另开一个模板，变量名用 `{{siteId}}` / `{{siteName}}` / `{{reason}}` / `{{replyDays}}`（与中文版保持一致，便于代码复用）。
 

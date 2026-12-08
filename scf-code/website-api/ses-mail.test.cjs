@@ -226,7 +226,7 @@ function sendBan(templateData, extra = {}) {
     subject: '【Demox】站点 STX0K1MD 已停用，可申诉',
     templateId: 226012,
     templateData,
-    replyTo: 'phosa@qq.com',
+    replyTo: 'appeal@mail.demox.site',
     ...extra
   });
 }
@@ -249,8 +249,8 @@ test('complete ban notice variables send template 226012 once with the default R
     assert.equal(seen.length, 1);
     const payload = JSON.parse(seen[0].request.body);
     assert.equal(payload.Template.TemplateID, 226012);
-    assert.equal(payload.ReplyToAddresses, 'phosa@qq.com');
-    assert.equal(notice.replyTo, 'phosa@qq.com');
+    assert.equal(payload.ReplyToAddresses, 'appeal@mail.demox.site');
+    assert.equal(notice.replyTo, 'appeal@mail.demox.site');
   }));
 });
 
@@ -409,7 +409,7 @@ test('buildSiteDisabledNotice falls back to 你的站点 when siteName is empty'
     assert.equal(notice.templateData.reason, '…');
     assert.equal(notice.templateData.replyDays, '3');
     assert.equal(notice.templateId, 226012);
-    assert.equal(notice.replyTo, 'phosa@qq.com');
+    assert.equal(notice.replyTo, 'appeal@mail.demox.site');
     assert.doesNotThrow(() => _sesMailForTest.assertBanNoticeData(notice.templateData));
   });
 });
