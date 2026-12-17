@@ -2140,6 +2140,18 @@ function zipEntries(names) {
   return names.map((entryName) => ({ entryName, isDirectory: false, getData: () => Buffer.from(entryName) }));
 }
 
+function zipBuffer(files) {
+  const zip = new AdmZip();
+  for (const [name, data] of files) {
+    zip.addFile(name, Buffer.isBuffer(data) ? data : Buffer.from(data));
+  }
+  return zip.toBuffer();
+}
+
+function parsedZipEntries(files) {
+  return new AdmZip(zipBuffer(files)).getEntries();
+}
+
 async function lockedDeploy(mem, names, prefix) {
   const lock = await websiteApi.acquireWebsiteDeployLock('SITEA001', 'u1');
   try {
@@ -2288,6 +2300,125 @@ test('a directory whose name ends in .exe is not an executable file', async () =
   assert.equal(puts, 1);
 });
 
+test('nested executable archives are rejected before put or delete of existing site objects', async () => {
+  const calls = [];
+  const store = new Map([
+    ['sites/u1/SITEA001/dist/legacy.js', Buffer.from('stock')],
+    ['sites/u2/OTHER001/dist/index.html', Buffer.from('other')]
+  ]);
+  const provider = {
+    put: async (key) => { calls.push(['put', key]); },
+    list: async () => { calls.push(['list']); return [...store.keys()].map((key) => ({ key })); },
+    delete: async (key) => { calls.push(['delete', key]); store.delete(key); }
+  };
+  const opts = { ownerId: 'u1', websiteId: 'SITEA001', provider };
+  const prefix = 'sites/u1/SITEA001/dist';
+
+  await assert.rejects(
+    () => websiteApi.deployZipToBucket({}, parsedZipEntries([
+      ['index.html', '<!doctype html>'],
+      ['vendor/libs.ZIP', zipBuffer([['bin/Setup.EXE', 'MZ']])]
+    ]), prefix, opts),
+    (err) => {
+      assert.equal(err.code, 'EXECUTABLE_FILE_REJECTED');
+      assert.match(err.message, /压缩包内的 vendor\/libs\.ZIP\/bin\/Setup\.EXE/);
+      assert.match(err.message, /GitHub Releases/);
+      assert.equal(String(err.message).includes('/agent'), false);
+      assert.equal(String(err.fileName).includes('/tmp'), false);
+      return true;
+    }
+  );
+
+  let deep = zipBuffer([['payload/app.APK', 'apk']]);
+  deep = zipBuffer([['inner.zip', deep]]);
+  await assert.rejects(
+    () => websiteApi.deployZipToBucket({}, parsedZipEntries([
+      ['index.html', '<!doctype html>'],
+      ['outer.ZIP', deep]
+    ]), prefix, opts),
+    (err) => {
+      assert.equal(err.code, 'EXECUTABLE_FILE_REJECTED');
+      assert.equal(err.fileName, 'outer.ZIP/inner.zip/payload/app.APK');
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    () => websiteApi.deployZipToBucket({}, parsedZipEntries([
+      ['index.html', '<!doctype html>'],
+      ['vendor/bad.zip', 'not-a-zip']
+    ]), prefix, opts),
+    (err) => {
+      assert.equal(err.code, 'NESTED_ZIP_REJECTED');
+      assert.equal(err.reason, 'corrupt');
+      assert.match(err.message, /vendor\/bad\.zip/);
+      return true;
+    }
+  );
+
+  let nested = zipBuffer([['bin/app.exe', 'MZ']]);
+  nested = zipBuffer([['d.zip', nested]]);
+  nested = zipBuffer([['c.zip', nested]]);
+  nested = zipBuffer([['b.zip', nested]]);
+  await assert.rejects(
+    () => websiteApi.deployZipToBucket({}, parsedZipEntries([['a.zip', nested], ['index.html', '<!doctype html>']]), prefix, opts),
+    (err) => {
+      assert.equal(err.code, 'NESTED_ZIP_REJECTED');
+      assert.equal(err.reason, 'depth');
+      return true;
+    }
+  );
+
+  let reads = 0;
+  await assert.rejects(
+    () => websiteApi.deployZipToBucket({}, [
+      ...zipEntries(['index.html']),
+      {
+        entryName: 'vendor/huge.zip',
+        isDirectory: false,
+        header: { size: 0x7fffffff, method: 8, encrypted: false },
+        getCompressedData() { reads += 1; return Buffer.from([1]); },
+        getData() { throw new Error('should not allocate'); }
+      }
+    ], prefix, opts),
+    (err) => {
+      assert.equal(err.code, 'NESTED_ZIP_REJECTED');
+      assert.equal(err.reason, 'bytes');
+      return true;
+    }
+  );
+
+  assert.equal(reads, 0);
+  assert.deepEqual(calls, []);
+  assert.equal(store.get('sites/u1/SITEA001/dist/legacy.js').toString(), 'stock');
+  assert.equal(store.get('sites/u2/OTHER001/dist/index.html').toString(), 'other');
+});
+
+test('a nested zip of html, js, json, and an image still deploys', async () => {
+  const puts = [];
+  const store = new Map([['sites/u2/OTHER001/dist/index.html', Buffer.from('other')]]);
+  const provider = {
+    put: async (key) => { puts.push(key); store.set(key, Buffer.from('new')); },
+    list: async () => [...store.keys()].map((key) => ({ key })),
+    delete: async (key) => { store.delete(key); }
+  };
+  const uploaded = await websiteApi.deployZipToBucket({}, parsedZipEntries([
+    ['index.html', '<!doctype html><title>ok</title>'],
+    ['assets/pkg.zip', zipBuffer([
+      ['index.html', '<!doctype html>'],
+      ['app.js', 'console.log(1)'],
+      ['data.json', '{"ok":true}'],
+      ['logo.png', 'png']
+    ])]
+  ]), 'sites/u1/SITEA001/dist', { ownerId: 'u1', websiteId: 'SITEA001', provider });
+  assert.equal(uploaded, 2);
+  assert.deepEqual(puts.sort(), [
+    'sites/u1/SITEA001/dist/assets/pkg.zip',
+    'sites/u1/SITEA001/dist/index.html'
+  ]);
+  assert.equal(store.get('sites/u2/OTHER001/dist/index.html').toString(), 'other');
+});
+
 test('init and upload reject executable names and zip members before publishing', async () => {
   const previousQuery = queryImpl;
   let queries = 0;
@@ -2335,6 +2466,78 @@ test('init and upload reject executable names and zip members before publishing'
     const allowedBody = JSON.parse(allowed.body);
     assert.notEqual(allowedBody.code, 'EXECUTABLE_FILE_REJECTED');
     assert.equal(String(allowedBody.message || '').includes('可执行文件'), false);
+  } finally {
+    queryImpl = previousQuery;
+  }
+});
+
+test('upload_and_deploy rejects nested zip executables before site writes, and still allows a normal nested zip', async () => {
+  const previousQuery = queryImpl;
+  const sqls = [];
+  queryImpl = async (sql) => {
+    sqls.push(String(sql));
+    if (String(sql).includes('product_events')) return { affectedRows: 1 };
+    throw new Error(`unexpected query: ${sql}`);
+  };
+
+  try {
+    const exeZip = zipBuffer([
+      ['index.html', '<!doctype html><title>ok</title>'],
+      ['vendor/libs.ZIP', zipBuffer([['bin/Setup.EXE', 'MZ']])]
+    ]);
+    const rejected = await request('upload_and_deploy', {
+      fileName: 'dist.zip',
+      fileContentBase64: exeZip.toString('base64')
+    });
+    const rejectedBody = JSON.parse(rejected.body);
+    assert.equal(rejected.statusCode, 200);
+    assert.equal(rejectedBody.success, false);
+    assert.equal(rejectedBody.code, 'EXECUTABLE_FILE_REJECTED');
+    assert.match(rejectedBody.message, /vendor\/libs\.ZIP\/bin\/Setup\.EXE/);
+    assert.equal(String(rejectedBody.fileName).includes('/agent'), false);
+
+    let deep = zipBuffer([['app.apk', 'apk']]);
+    deep = zipBuffer([['mid.ZIP', deep]]);
+    const deepZip = zipBuffer([
+      ['index.html', '<!doctype html>'],
+      ['outer.zip', deep]
+    ]);
+    const deepRejected = JSON.parse((await request('upload_and_deploy', {
+      fileName: 'dist.zip',
+      fileContentBase64: deepZip.toString('base64')
+    })).body);
+    assert.equal(deepRejected.code, 'EXECUTABLE_FILE_REJECTED');
+    assert.equal(deepRejected.fileName, 'outer.zip/mid.ZIP/app.apk');
+
+    const broken = JSON.parse((await request('upload_and_deploy', {
+      fileName: 'dist.zip',
+      fileContentBase64: zipBuffer([
+        ['index.html', '<!doctype html>'],
+        ['vendor/bad.zip', 'not-a-zip']
+      ]).toString('base64')
+    })).body);
+    assert.equal(broken.code, 'NESTED_ZIP_REJECTED');
+    assert.equal(broken.reason, 'corrupt');
+    assert.equal(sqls.some((sql) => /websites|website_deploy_locks|storage_buckets/i.test(sql)), false);
+
+    const safe = JSON.parse((await request('upload_and_deploy', {
+      fileName: 'dist.zip',
+      fileContentBase64: zipBuffer([
+        ['index.html', '<!doctype html><title>ok</title>'],
+        ['assets/pkg.zip', zipBuffer([
+          ['app.js', 'console.log(1)'],
+          ['data.json', '{"ok":true}'],
+          ['logo.png', 'png']
+        ])]
+      ]).toString('base64')
+    })).body);
+    assert.notEqual(safe.code, 'EXECUTABLE_FILE_REJECTED');
+    assert.notEqual(safe.code, 'NESTED_ZIP_REJECTED');
+    assert.equal(String(safe.message || '').includes('可执行文件'), false);
+
+    assert.equal(websiteApi.isTerminalDeployFailure('EXECUTABLE_FILE_REJECTED'), true);
+    assert.equal(websiteApi.isTerminalDeployFailure('NESTED_ZIP_REJECTED'), true);
+    assert.equal(websiteApi.isTerminalDeployFailure('UPLOAD_INCOMPLETE'), false);
   } finally {
     queryImpl = previousQuery;
   }

@@ -212,7 +212,7 @@ async function main(argv, env = process.env, io = {}) {
       siteCount: null,
       objectCount: null,
       note: '未访问 COS 或数据库，不能给出线上存量。下面的命令只读列出对象，不会删除或改写。',
-      archiveFollowUp: '部署拒收检查的是上传 ZIP 的条目名。ZIP 里面再套 ZIP/7z 的可执行文件本次不拆开，留作后续。',
+      archiveFollowUp: '部署拒收会检查上传 ZIP 的条目名，并拆开内嵌 .zip（有深度、条目数和解压字节上限）。内嵌 .7z 不打开，其中的可执行文件这次仍看不到。',
       ops: opsHelp()
     }, null, 2)}\n`);
     return 0;
