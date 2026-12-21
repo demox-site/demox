@@ -6,6 +6,7 @@
  *   GET /health → 200
  *   https://www.demox.site/ → 200，并且页面引用的当前 bundle 也是 200
  *   非管理员测试账号登录后，init_deploy_upload 拒收 x.exe / Setup.MSI，
+ *   upload_and_deploy 拒收内嵌 .zip 里的可执行文件（不带 websiteId），
  *   再把同一个测试站点重新发布，再把站点页面抓下来核对
  *
  * 账号密码只来自环境变量 DEMOX_SMOKE_EMAIL / DEMOX_SMOKE_PASSWORD（GitHub secrets）。
@@ -145,6 +146,15 @@ function storeZip(files) {
 
 function smokeHtml(marker) {
   return `<!doctype html><html><head><title>demox smoke</title></head><body><p>${marker}</p></body></html>`;
+}
+
+/** 外层是普通部署 ZIP，内层 vendor/libs.ZIP 含 Setup.EXE。init_deploy_upload 只看外层文件名，走不到这一层。 */
+function nestedExecutableZip() {
+  const inner = storeZip([{ name: 'bin/Setup.EXE', data: 'MZ' }]);
+  return storeZip([
+    { name: 'index.html', data: '<!doctype html><title>nested zip smoke</title>' },
+    { name: 'vendor/libs.ZIP', data: inner }
+  ]);
 }
 
 function bundleNames(html) {
@@ -308,6 +318,36 @@ async function rejectExecutableUploads(account, token, deps) {
   }
 }
 
+async function rejectNestedExecutableZip(account, token, deps) {
+  // init_deploy_upload 只按外层文件名拒收，dist.zip 不会打开内嵌 ZIP。
+  // 分块 complete_deploy_upload 必须先 init，会写入 deploy_upload_sessions 和 _deploy_uploads 分块。
+  // upload_and_deploy 进入 deployZipBuffer：先查条目名，再递归拆开内嵌 .zip，发生在读库、加锁、上传之前。
+  // 不带 websiteId / projectId，拒收成功时不会改写冒烟站点，也不会新建站点。
+  // 拒收后 handleUploadAndDeploy 仍会记一条 product_events 的 deploy_fail，不改 websites / sites/。
+  // executableArchiveReject 走 ok()：HTTP 200，success=false，code=EXECUTABLE_FILE_REJECTED。
+  const zip = nestedExecutableZip();
+  const res = await fetchText(deps.fetchImpl, `${account.base}/deploy`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`
+    },
+    body: JSON.stringify({
+      action: 'upload_and_deploy',
+      fileName: 'dist.zip',
+      fileContentBase64: zip.toString('base64')
+    })
+  });
+  const body = parseJson(res.text);
+  const code = body && body.code ? String(body.code).slice(0, 80) : '';
+  deps.log(`  ${account.label} reject nested zip: HTTP ${res.status}${code ? ` code=${code}` : ''}`);
+  const rejected = res.status === 200 && body && body.success === false && body.code === 'EXECUTABLE_FILE_REJECTED';
+  if (!rejected) {
+    throw new Error(`${account.label} 内嵌 ZIP 可执行文件拒收失败：HTTP ${res.status}${code ? ` ${code}` : ''}`);
+  }
+}
+
 async function publishSite(account, config, token, deps) {
   const zip = storeZip([{ name: 'index.html', data: smokeHtml(config.marker) }]);
   const res = await fetchText(deps.fetchImpl, `${account.base}/deploy`, {
@@ -349,6 +389,7 @@ async function checkAccount(account, config, deps) {
   const token = await login(account, config, deps);
   await assertNotAdmin(account, token, deps);
   await rejectExecutableUploads(account, token, deps);
+  await rejectNestedExecutableZip(account, token, deps);
   await publishSite(account, config, token, deps);
 }
 
@@ -393,6 +434,7 @@ module.exports = {
   createRedactor,
   maskSecret,
   storeZip,
+  nestedExecutableZip,
   smokeHtml,
   bundleNames,
   runSmoke
