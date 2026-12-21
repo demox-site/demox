@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const {
   readSmokeConfig,
   storeZip,
+  nestedExecutableZip,
   bundleNames,
   runSmoke
 } = require('./release-smoke.cjs');
@@ -60,7 +61,8 @@ function happyRoutes({
   health = 200,
   siteMarker = true,
   rejectExe = { status: 200, success: false, code: 'EXECUTABLE_FILE_REJECTED' },
-  rejectMsi = { status: 200, success: false, code: 'EXECUTABLE_FILE_REJECTED' }
+  rejectMsi = { status: 200, success: false, code: 'EXECUTABLE_FILE_REJECTED' },
+  rejectNested = { status: 200, success: false, code: 'EXECUTABLE_FILE_REJECTED' }
 } = {}) {
   const html = '<!doctype html><script src="/assets/index-abc123.js"></script>';
   const rejectBody = (spec) => JSON.stringify({ success: spec.success, code: spec.code, message: '发布失败：可执行文件' });
@@ -87,6 +89,11 @@ function happyRoutes({
       match: (url, opts) => url.endsWith('/deploy') && bodyOf(opts).action === 'init_deploy_upload',
       status: rejectExe.status,
       body: rejectBody(rejectExe)
+    },
+    {
+      match: (url, opts) => url.endsWith('/deploy') && bodyOf(opts).action === 'upload_and_deploy' && !bodyOf(opts).websiteId,
+      status: rejectNested.status,
+      body: rejectBody(rejectNested)
     },
     {
       match: (url, opts) => url.endsWith('/deploy'),
@@ -137,6 +144,15 @@ test('zip is a stored archive whose index contains the marker', () => {
   assert.ok(zip.includes(Buffer.from('demox-smoke-42')));
 });
 
+test('nested executable zip stores an inner archive named .ZIP with Setup.EXE', () => {
+  const zip = nestedExecutableZip();
+  assert.equal(zip.readUInt32LE(0), 0x04034b50);
+  assert.ok(zip.includes(Buffer.from('index.html')));
+  assert.ok(zip.includes(Buffer.from('vendor/libs.ZIP')));
+  assert.ok(zip.includes(Buffer.from('bin/Setup.EXE')));
+  assert.equal(zip.includes(Buffer.from('x.exe')), false);
+});
+
 test('happy path smokes both accounts and masks the password before any other log', async () => {
   const sink = { lines: [] };
   const fetchImpl = fakeFetch(happyRoutes());
@@ -156,8 +172,22 @@ test('happy path smokes both accounts and masks the password before any other lo
   assert.equal(text.includes(PASSWORD), false);
   assert.equal(text.includes(EMAIL), false);
   assert.equal(text.includes(TOKEN), false);
-  const publishes = deployCalls(fetchImpl, 'upload_and_deploy');
+  const deploys = deployCalls(fetchImpl, 'upload_and_deploy');
+  const nestedRejects = deploys.filter((call) => !bodyOf(call).websiteId);
+  const publishes = deploys.filter((call) => bodyOf(call).websiteId);
+  assert.equal(nestedRejects.length, 2);
   assert.equal(publishes.length, 2);
+  for (const call of nestedRejects) {
+    const body = bodyOf(call);
+    assert.equal(body.action, 'upload_and_deploy');
+    assert.equal(body.fileName, 'dist.zip');
+    assert.equal(body.websiteId, undefined);
+    assert.equal(body.projectId, undefined);
+    assert.equal(call.headers.Authorization, `Bearer ${TOKEN}`);
+    const zip = Buffer.from(body.fileContentBase64, 'base64');
+    assert.ok(zip.includes(Buffer.from('vendor/libs.ZIP')));
+    assert.ok(zip.includes(Buffer.from('bin/Setup.EXE')));
+  }
   assert.equal(bodyOf(publishes[0]).fileName, 'index.html.zip');
   assert.equal(bodyOf(publishes[0]).websiteId, WEBSITE_ID);
   const rejects = deployCalls(fetchImpl, 'init_deploy_upload');
@@ -172,6 +202,7 @@ test('happy path smokes both accounts and masks the password before any other lo
     'list_user_roles',
     'init_deploy_upload',
     'init_deploy_upload',
+    'upload_and_deploy',
     'upload_and_deploy'
   ]);
   assert.deepEqual(postActions(fetchImpl, 'https://lin-backup.example'), [
@@ -179,6 +210,7 @@ test('happy path smokes both accounts and masks the password before any other lo
     'list_user_roles',
     'init_deploy_upload',
     'init_deploy_upload',
+    'upload_and_deploy',
     'upload_and_deploy'
   ]);
   const login = fetchImpl.calls.find((call) => call.url.endsWith('/auth/login'));
@@ -187,6 +219,7 @@ test('happy path smokes both accounts and masks the password before any other lo
   assert.match(text, /磷/);
   assert.match(text, /reject x\.exe: HTTP 200 code=EXECUTABLE_FILE_REJECTED/);
   assert.match(text, /reject Setup\.MSI: HTTP 200 code=EXECUTABLE_FILE_REJECTED/);
+  assert.match(text, /reject nested zip: HTTP 200 code=EXECUTABLE_FILE_REJECTED/);
 });
 
 test('an admin test account fails before publish', async () => {
@@ -254,6 +287,34 @@ test('executable rejection with the wrong HTTP status fails the smoke before pub
     /可执行文件拒收失败：x\.exe HTTP 500 EXECUTABLE_FILE_REJECTED/
   );
   assert.equal(deployCalls(fetchImpl, 'upload_and_deploy').length, 0);
+});
+
+test('accepting a nested zip executable fails the smoke before publish', async () => {
+  const fetchImpl = fakeFetch(happyRoutes({
+    rejectNested: { status: 200, success: true, code: '' }
+  }));
+  await assert.rejects(
+    () => runSmoke({ env: env(), fetchImpl, rawLog: () => {}, log: () => {}, secrets: [], wait: async () => {} }),
+    /内嵌 ZIP 可执行文件拒收失败：HTTP 200/
+  );
+  const publishes = deployCalls(fetchImpl, 'upload_and_deploy').filter((call) => bodyOf(call).websiteId);
+  assert.equal(publishes.length, 0);
+  assert.equal(deployCalls(fetchImpl, 'init_deploy_upload').length, 2);
+  assert.equal(deployCalls(fetchImpl, 'upload_and_deploy').length, 1);
+  assert.equal(bodyOf(deployCalls(fetchImpl, 'upload_and_deploy')[0]).websiteId, undefined);
+});
+
+test('nested zip rejection with the wrong code fails the smoke before publish', async () => {
+  const fetchImpl = fakeFetch(happyRoutes({
+    rejectNested: { status: 200, success: false, code: 'NESTED_ZIP_REJECTED' }
+  }));
+  await assert.rejects(
+    () => runSmoke({ env: env(), fetchImpl, rawLog: () => {}, log: () => {}, secrets: [], wait: async () => {} }),
+    /内嵌 ZIP 可执行文件拒收失败：HTTP 200 NESTED_ZIP_REJECTED/
+  );
+  const publishes = deployCalls(fetchImpl, 'upload_and_deploy').filter((call) => bodyOf(call).websiteId);
+  assert.equal(publishes.length, 0);
+  assert.equal(deployCalls(fetchImpl, 'upload_and_deploy').length, 1);
 });
 
 test('published site must contain this run marker', async () => {

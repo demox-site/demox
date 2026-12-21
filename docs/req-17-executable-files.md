@@ -60,3 +60,9 @@ macOS 附带的 `__MACOSX/._*.zip` 如果本身不是 ZIP，跳过。那段如�
 `.7z` 的文件名在 LZMA / LZMA2 流里。Node 没有内置 LZMA 解码器。纯 JS 的 LZMA 实现体积和解压成本都不适合放进 website-api 的部署请求；带原生二进制的 7z 绑定这次也不引入。`adm-zip` 只读 ZIP。
 
 因此这次只打开内嵌 `.zip`。名为 `.7z`（以及 `.rar` 等其它非 ZIP）的条目不会被打开，也不会仅仅因为扩展名被拒。把 `.exe` 放进 `.7z` 再放进部署 ZIP，这次仍然检测不到。
+
+## 发布冒烟
+
+`scripts/ci/release-smoke.cjs` 在重新发布测试站之前做两段拒收检查。`init_deploy_upload` 仍只带外层文件名，检查 `x.exe` / `Setup.MSI`。内嵌 ZIP 走 `upload_and_deploy`：提交 `dist.zip`，里面有 `index.html` 和 `vendor/libs.ZIP`，内层是 `bin/Setup.EXE`。请求不带 `websiteId`。期望 HTTP 200、`success=false`、`code=EXECUTABLE_FILE_REJECTED`。被接受或错误码不对时，冒烟在发布前失败。
+
+分块 `complete_deploy_upload` 也会走到同一段递归检查，但必须先 `init_deploy_upload`，会留下上传会话，所以冒烟不用这条路径。拒收发生在读 `websites`、加锁和上传之前；`upload_and_deploy` 结束后仍会记一条 `product_events` 的 `deploy_fail`，不改 `websites` 行，也不改 `sites/` 对象。
