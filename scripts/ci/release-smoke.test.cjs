@@ -6,6 +6,7 @@ const {
   readSmokeConfig,
   storeZip,
   nestedExecutableZip,
+  nestedCorruptZip,
   bundleNames,
   runSmoke
 } = require('./release-smoke.cjs');
@@ -56,16 +57,39 @@ function bodyOf(opts) {
   }
 }
 
+function zipOf(opts) {
+  try {
+    return Buffer.from(bodyOf(opts).fileContentBase64 || '', 'base64');
+  } catch {
+    return Buffer.alloc(0);
+  }
+}
+
+function isNestedExecutableUpload(opts) {
+  const zip = zipOf(opts);
+  return zip.includes(Buffer.from('vendor/libs.ZIP')) && zip.includes(Buffer.from('bin/Setup.EXE'));
+}
+
+function isNestedCorruptUpload(opts) {
+  const zip = zipOf(opts);
+  return zip.includes(Buffer.from('vendor/bad.zip')) && zip.includes(Buffer.from('not-a-zip'));
+}
+
 function happyRoutes({
   adminStatus = 403,
   health = 200,
   siteMarker = true,
   rejectExe = { status: 200, success: false, code: 'EXECUTABLE_FILE_REJECTED' },
   rejectMsi = { status: 200, success: false, code: 'EXECUTABLE_FILE_REJECTED' },
-  rejectNested = { status: 200, success: false, code: 'EXECUTABLE_FILE_REJECTED' }
+  rejectNested = { status: 200, success: false, code: 'EXECUTABLE_FILE_REJECTED' },
+  rejectCorruptNested = { status: 200, success: false, code: 'NESTED_ZIP_REJECTED' }
 } = {}) {
   const html = '<!doctype html><script src="/assets/index-abc123.js"></script>';
-  const rejectBody = (spec) => JSON.stringify({ success: spec.success, code: spec.code, message: '发布失败：可执行文件' });
+  const rejectBody = (spec) => {
+    const payload = { success: spec.success, code: spec.code, message: spec.message || '发布失败：可执行文件' };
+    if (spec.reason) payload.reason = spec.reason;
+    return JSON.stringify(payload);
+  };
   return [
     { match: (url) => url.endsWith('/health'), status: health, body: '{"status":"ok"}' },
     { match: (url) => url === 'https://www.example/' || url === 'https://www.example', status: 200, body: html },
@@ -91,9 +115,14 @@ function happyRoutes({
       body: rejectBody(rejectExe)
     },
     {
-      match: (url, opts) => url.endsWith('/deploy') && bodyOf(opts).action === 'upload_and_deploy' && !bodyOf(opts).websiteId,
+      match: (url, opts) => url.endsWith('/deploy') && bodyOf(opts).action === 'upload_and_deploy' && !bodyOf(opts).websiteId && isNestedExecutableUpload(opts),
       status: rejectNested.status,
       body: rejectBody(rejectNested)
+    },
+    {
+      match: (url, opts) => url.endsWith('/deploy') && bodyOf(opts).action === 'upload_and_deploy' && !bodyOf(opts).websiteId && isNestedCorruptUpload(opts),
+      status: rejectCorruptNested.status,
+      body: rejectBody({ ...rejectCorruptNested, message: rejectCorruptNested.message || '发布失败：内嵌 ZIP 已损坏' })
     },
     {
       match: (url, opts) => url.endsWith('/deploy'),
@@ -153,6 +182,16 @@ test('nested executable zip stores an inner archive named .ZIP with Setup.EXE', 
   assert.equal(zip.includes(Buffer.from('x.exe')), false);
 });
 
+test('nested corrupt zip stores an inner archive named .zip that is not a zip', () => {
+  const zip = nestedCorruptZip();
+  assert.equal(zip.readUInt32LE(0), 0x04034b50);
+  assert.ok(zip.includes(Buffer.from('index.html')));
+  assert.ok(zip.includes(Buffer.from('vendor/bad.zip')));
+  assert.ok(zip.includes(Buffer.from('not-a-zip')));
+  assert.equal(zip.includes(Buffer.from('bin/Setup.EXE')), false);
+  assert.equal(zip.includes(Buffer.from('vendor/libs.ZIP')), false);
+});
+
 test('happy path smokes both accounts and masks the password before any other log', async () => {
   const sink = { lines: [] };
   const fetchImpl = fakeFetch(happyRoutes());
@@ -173,9 +212,11 @@ test('happy path smokes both accounts and masks the password before any other lo
   assert.equal(text.includes(EMAIL), false);
   assert.equal(text.includes(TOKEN), false);
   const deploys = deployCalls(fetchImpl, 'upload_and_deploy');
-  const nestedRejects = deploys.filter((call) => !bodyOf(call).websiteId);
+  const nestedRejects = deploys.filter((call) => !bodyOf(call).websiteId && isNestedExecutableUpload(call));
+  const corruptRejects = deploys.filter((call) => !bodyOf(call).websiteId && isNestedCorruptUpload(call));
   const publishes = deploys.filter((call) => bodyOf(call).websiteId);
   assert.equal(nestedRejects.length, 2);
+  assert.equal(corruptRejects.length, 2);
   assert.equal(publishes.length, 2);
   for (const call of nestedRejects) {
     const body = bodyOf(call);
@@ -187,6 +228,17 @@ test('happy path smokes both accounts and masks the password before any other lo
     const zip = Buffer.from(body.fileContentBase64, 'base64');
     assert.ok(zip.includes(Buffer.from('vendor/libs.ZIP')));
     assert.ok(zip.includes(Buffer.from('bin/Setup.EXE')));
+  }
+  for (const call of corruptRejects) {
+    const body = bodyOf(call);
+    assert.equal(body.action, 'upload_and_deploy');
+    assert.equal(body.fileName, 'dist.zip');
+    assert.equal(body.websiteId, undefined);
+    assert.equal(body.projectId, undefined);
+    assert.equal(call.headers.Authorization, `Bearer ${TOKEN}`);
+    const zip = Buffer.from(body.fileContentBase64, 'base64');
+    assert.ok(zip.includes(Buffer.from('vendor/bad.zip')));
+    assert.ok(zip.includes(Buffer.from('not-a-zip')));
   }
   assert.equal(bodyOf(publishes[0]).fileName, 'index.html.zip');
   assert.equal(bodyOf(publishes[0]).websiteId, WEBSITE_ID);
@@ -203,6 +255,7 @@ test('happy path smokes both accounts and masks the password before any other lo
     'init_deploy_upload',
     'init_deploy_upload',
     'upload_and_deploy',
+    'upload_and_deploy',
     'upload_and_deploy'
   ]);
   assert.deepEqual(postActions(fetchImpl, 'https://lin-backup.example'), [
@@ -210,6 +263,7 @@ test('happy path smokes both accounts and masks the password before any other lo
     'list_user_roles',
     'init_deploy_upload',
     'init_deploy_upload',
+    'upload_and_deploy',
     'upload_and_deploy',
     'upload_and_deploy'
   ]);
@@ -220,6 +274,42 @@ test('happy path smokes both accounts and masks the password before any other lo
   assert.match(text, /reject x\.exe: HTTP 200 code=EXECUTABLE_FILE_REJECTED/);
   assert.match(text, /reject Setup\.MSI: HTTP 200 code=EXECUTABLE_FILE_REJECTED/);
   assert.match(text, /reject nested zip: HTTP 200 code=EXECUTABLE_FILE_REJECTED/);
+  assert.match(text, /reject nested corrupt zip: HTTP 200 code=NESTED_ZIP_REJECTED/);
+});
+
+test('corrupt nested zip rejection without reason still continues to publish', async () => {
+  const fetchImpl = fakeFetch(happyRoutes({
+    rejectCorruptNested: { status: 200, success: false, code: 'NESTED_ZIP_REJECTED' }
+  }));
+  const result = await runSmoke({
+    env: env(),
+    fetchImpl,
+    rawLog: () => {},
+    log: () => {},
+    secrets: [],
+    wait: async () => {}
+  });
+  assert.deepEqual(result.accounts, ['ek', 'lin']);
+  const publishes = deployCalls(fetchImpl, 'upload_and_deploy').filter((call) => bodyOf(call).websiteId);
+  assert.equal(publishes.length, 2);
+});
+
+test('corrupt nested zip rejection with reason=corrupt still continues to publish', async () => {
+  const fetchImpl = fakeFetch(happyRoutes({
+    rejectCorruptNested: { status: 200, success: false, code: 'NESTED_ZIP_REJECTED', reason: 'corrupt' }
+  }));
+  const sink = { lines: [] };
+  await runSmoke({
+    env: env(),
+    fetchImpl,
+    rawLog: (line) => sink.lines.push(line),
+    log: (line) => sink.lines.push(line),
+    secrets: [],
+    wait: async () => {}
+  });
+  assert.match(visible(sink.lines), /reject nested corrupt zip: HTTP 200 code=NESTED_ZIP_REJECTED reason=corrupt/);
+  const publishes = deployCalls(fetchImpl, 'upload_and_deploy').filter((call) => bodyOf(call).websiteId);
+  assert.equal(publishes.length, 2);
 });
 
 test('an admin test account fails before publish', async () => {
@@ -315,6 +405,50 @@ test('nested zip rejection with the wrong code fails the smoke before publish', 
   const publishes = deployCalls(fetchImpl, 'upload_and_deploy').filter((call) => bodyOf(call).websiteId);
   assert.equal(publishes.length, 0);
   assert.equal(deployCalls(fetchImpl, 'upload_and_deploy').length, 1);
+  assert.equal(deployCalls(fetchImpl, 'upload_and_deploy').some((call) => isNestedCorruptUpload(call)), false);
+});
+
+test('accepting a corrupt nested zip fails the smoke before publish', async () => {
+  const fetchImpl = fakeFetch(happyRoutes({
+    rejectCorruptNested: { status: 200, success: true, code: '' }
+  }));
+  await assert.rejects(
+    () => runSmoke({ env: env(), fetchImpl, rawLog: () => {}, log: () => {}, secrets: [], wait: async () => {} }),
+    /损坏内嵌 ZIP 拒收失败：HTTP 200/
+  );
+  const publishes = deployCalls(fetchImpl, 'upload_and_deploy').filter((call) => bodyOf(call).websiteId);
+  assert.equal(publishes.length, 0);
+  assert.equal(deployCalls(fetchImpl, 'init_deploy_upload').length, 2);
+  assert.equal(deployCalls(fetchImpl, 'upload_and_deploy').length, 2);
+  assert.equal(isNestedExecutableUpload(deployCalls(fetchImpl, 'upload_and_deploy')[0]), true);
+  assert.equal(isNestedCorruptUpload(deployCalls(fetchImpl, 'upload_and_deploy')[1]), true);
+  assert.equal(bodyOf(deployCalls(fetchImpl, 'upload_and_deploy')[1]).websiteId, undefined);
+});
+
+test('corrupt nested zip rejection with the wrong code fails the smoke before publish', async () => {
+  const fetchImpl = fakeFetch(happyRoutes({
+    rejectCorruptNested: { status: 200, success: false, code: 'EXECUTABLE_FILE_REJECTED' }
+  }));
+  await assert.rejects(
+    () => runSmoke({ env: env(), fetchImpl, rawLog: () => {}, log: () => {}, secrets: [], wait: async () => {} }),
+    /损坏内嵌 ZIP 拒收失败：HTTP 200 EXECUTABLE_FILE_REJECTED/
+  );
+  const publishes = deployCalls(fetchImpl, 'upload_and_deploy').filter((call) => bodyOf(call).websiteId);
+  assert.equal(publishes.length, 0);
+  assert.equal(deployCalls(fetchImpl, 'upload_and_deploy').length, 2);
+});
+
+test('corrupt nested zip rejection with the wrong HTTP status fails the smoke before publish', async () => {
+  const fetchImpl = fakeFetch(happyRoutes({
+    rejectCorruptNested: { status: 500, success: false, code: 'NESTED_ZIP_REJECTED' }
+  }));
+  await assert.rejects(
+    () => runSmoke({ env: env(), fetchImpl, rawLog: () => {}, log: () => {}, secrets: [], wait: async () => {} }),
+    /损坏内嵌 ZIP 拒收失败：HTTP 500 NESTED_ZIP_REJECTED/
+  );
+  const publishes = deployCalls(fetchImpl, 'upload_and_deploy').filter((call) => bodyOf(call).websiteId);
+  assert.equal(publishes.length, 0);
+  assert.equal(deployCalls(fetchImpl, 'upload_and_deploy').length, 2);
 });
 
 test('published site must contain this run marker', async () => {

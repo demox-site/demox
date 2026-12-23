@@ -63,6 +63,8 @@ macOS 附带的 `__MACOSX/._*.zip` 如果本身不是 ZIP，跳过。那段如�
 
 ## 发布冒烟
 
-`scripts/ci/release-smoke.cjs` 在重新发布测试站之前做两段拒收检查。`init_deploy_upload` 仍只带外层文件名，检查 `x.exe` / `Setup.MSI`。内嵌 ZIP 走 `upload_and_deploy`：提交 `dist.zip`，里面有 `index.html` 和 `vendor/libs.ZIP`，内层是 `bin/Setup.EXE`。请求不带 `websiteId`。期望 HTTP 200、`success=false`、`code=EXECUTABLE_FILE_REJECTED`。被接受或错误码不对时，冒烟在发布前失败。
+`scripts/ci/release-smoke.cjs` 在重新发布测试站之前做三段拒收检查。`init_deploy_upload` 仍只带外层文件名，检查 `x.exe` / `Setup.MSI`。内嵌 ZIP 可执行文件走 `upload_and_deploy`：提交 `dist.zip`，里面有 `index.html` 和 `vendor/libs.ZIP`，内层是 `bin/Setup.EXE`。请求不带 `websiteId`。期望 HTTP 200、`success=false`、`code=EXECUTABLE_FILE_REJECTED`。被接受或错误码不对时，冒烟在发布前失败。
 
-分块 `complete_deploy_upload` 也会走到同一段递归检查，但必须先 `init_deploy_upload`，会留下上传会话，所以冒烟不用这条路径。拒收发生在读 `websites`、加锁和上传之前；`upload_and_deploy` 结束后仍会记一条 `product_events` 的 `deploy_fail`，不改 `websites` 行，也不改 `sites/` 对象。
+损坏的内嵌 ZIP 走同一条 `upload_and_deploy`：提交 `dist.zip`，里面有 `index.html` 和 `vendor/bad.zip`，内层内容是 `not-a-zip`。请求同样不带 `websiteId`。期望 HTTP 200、`success=false`、`code=NESTED_ZIP_REJECTED`。响应里如果带了 `reason`，再核对 `reason=corrupt`；没有这个字段时只看公开的 `code`。被接受、HTTP 状态不对、或错误码不对时，冒烟在发布前失败。
+
+分块 `complete_deploy_upload` 也会走到同一段递归检查，但必须先 `init_deploy_upload`，会留下上传会话，所以冒烟不用这条路径。拒收发生在读 `websites`、加锁和上传之前；`upload_and_deploy` 结束后仍会记一条 `product_events` 的 `deploy_fail`，不改 `websites` 行，也不改 `sites/` 对象。不带 `websiteId` 时，即使拒收失效也不会改写已有冒烟站点。

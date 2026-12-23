@@ -6,8 +6,8 @@
  *   GET /health → 200
  *   https://www.demox.site/ → 200，并且页面引用的当前 bundle 也是 200
  *   非管理员测试账号登录后，init_deploy_upload 拒收 x.exe / Setup.MSI，
- *   upload_and_deploy 拒收内嵌 .zip 里的可执行文件（不带 websiteId），
- *   再把同一个测试站点重新发布，再把站点页面抓下来核对
+ *   upload_and_deploy 拒收内嵌 .zip 里的可执行文件，以及损坏的内嵌 .zip
+ *   （都不带 websiteId），再把同一个测试站点重新发布，再把站点页面抓下来核对
  *
  * 账号密码只来自环境变量 DEMOX_SMOKE_EMAIL / DEMOX_SMOKE_PASSWORD（GitHub secrets）。
  * 本文件不写死任何口令、令牌或邮箱。日志先打 ::add-mask::，再打印其它内容。
@@ -154,6 +154,14 @@ function nestedExecutableZip() {
   return storeZip([
     { name: 'index.html', data: '<!doctype html><title>nested zip smoke</title>' },
     { name: 'vendor/libs.ZIP', data: inner }
+  ]);
+}
+
+/** 外层是普通部署 ZIP，内层 vendor/bad.zip 不是 ZIP。init_deploy_upload 只看外层文件名，走不到这一层。 */
+function nestedCorruptZip() {
+  return storeZip([
+    { name: 'index.html', data: '<!doctype html><title>nested zip smoke</title>' },
+    { name: 'vendor/bad.zip', data: 'not-a-zip' }
   ]);
 }
 
@@ -348,6 +356,42 @@ async function rejectNestedExecutableZip(account, token, deps) {
   }
 }
 
+async function rejectNestedCorruptZip(account, token, deps) {
+  // 与内嵌可执行文件检查同一条路径：upload_and_deploy 进入 deployZipBuffer，
+  // 先查条目名，再递归拆开内嵌 .zip，发生在读库、加锁、上传之前。
+  // 不带 websiteId / projectId。拒收成功时不会改写冒烟站点，也不会新建站点。
+  // 这条路径不走 init_deploy_upload，不会写入 deploy_upload_sessions 或 _deploy_uploads 分块。
+  // 拒收后 handleUploadAndDeploy 仍会记一条 product_events 的 deploy_fail，不改 websites / sites/。
+  // executableArchiveReject 走 ok()：HTTP 200，success=false，code=NESTED_ZIP_REJECTED。
+  // reason 若出现则核对 corrupt；没有这个字段时只看公开的 code。
+  const zip = nestedCorruptZip();
+  const res = await fetchText(deps.fetchImpl, `${account.base}/deploy`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`
+    },
+    body: JSON.stringify({
+      action: 'upload_and_deploy',
+      fileName: 'dist.zip',
+      fileContentBase64: zip.toString('base64')
+    })
+  });
+  const body = parseJson(res.text);
+  const code = body && body.code ? String(body.code).slice(0, 80) : '';
+  const reason = body && typeof body.reason === 'string' ? body.reason.slice(0, 40) : '';
+  deps.log(`  ${account.label} reject nested corrupt zip: HTTP ${res.status}${code ? ` code=${code}` : ''}${reason ? ` reason=${reason}` : ''}`);
+  const rejected = res.status === 200
+    && body
+    && body.success === false
+    && body.code === 'NESTED_ZIP_REJECTED'
+    && (reason === '' || reason === 'corrupt');
+  if (!rejected) {
+    throw new Error(`${account.label} 损坏内嵌 ZIP 拒收失败：HTTP ${res.status}${code ? ` ${code}` : ''}${reason ? ` reason=${reason}` : ''}`);
+  }
+}
+
 async function publishSite(account, config, token, deps) {
   const zip = storeZip([{ name: 'index.html', data: smokeHtml(config.marker) }]);
   const res = await fetchText(deps.fetchImpl, `${account.base}/deploy`, {
@@ -390,6 +434,7 @@ async function checkAccount(account, config, deps) {
   await assertNotAdmin(account, token, deps);
   await rejectExecutableUploads(account, token, deps);
   await rejectNestedExecutableZip(account, token, deps);
+  await rejectNestedCorruptZip(account, token, deps);
   await publishSite(account, config, token, deps);
 }
 
@@ -435,6 +480,7 @@ module.exports = {
   maskSecret,
   storeZip,
   nestedExecutableZip,
+  nestedCorruptZip,
   smokeHtml,
   bundleNames,
   runSmoke
